@@ -1,0 +1,13 @@
+[Unit]
+Description=AimBorder screen border overlay
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/aimborder daemon
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=graphical-session.target
