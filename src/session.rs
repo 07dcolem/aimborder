@@ -29,6 +29,8 @@ pub struct Outcome {
     pub redraw: bool,
     pub reload_image: bool,
     pub resync: bool,
+    /// Start the lightgun driver once for this auto-show transition.
+    pub start_driver: bool,
     pub response: Response,
 }
 
@@ -52,6 +54,7 @@ pub struct Session {
     auto_matched: bool,
     matched_rule: Option<String>,
     focused_output: Option<String>,
+    calibration_hold: bool,
 }
 
 struct ValidatedSet {
@@ -86,7 +89,12 @@ impl Session {
             auto_matched: false,
             matched_rule: None,
             focused_output: None,
+            calibration_hold: false,
         }
+    }
+
+    pub fn driver_settings(&self) -> crate::config::DriverSettings {
+        self.config.driver.clone()
     }
 
     pub fn settings(&self) -> &Settings {
@@ -94,7 +102,32 @@ impl Session {
     }
 
     pub fn should_map(&self) -> bool {
-        self.visible && !self.delay_pending
+        self.visible && !self.delay_pending && !self.calibration_hold
+    }
+
+    /// Hide the border for driver calibration without forgetting visibility.
+    pub fn begin_calibration(&mut self) -> Outcome {
+        if self.calibration_hold {
+            return self.fail("calibration is already running");
+        }
+        self.calibration_hold = true;
+        self.delay_pending = false;
+        self.delay_generation = self.delay_generation.wrapping_add(1);
+        self.ok(Effect::Unmap, false, false, false)
+    }
+
+    /// Put the border back the way it was before calibration.
+    pub fn end_calibration(&mut self) -> Outcome {
+        if !self.calibration_hold {
+            return self.ok(Effect::None, false, false, false);
+        }
+        self.calibration_hold = false;
+        if self.visible {
+            self.delay_pending = false;
+            self.ok(Effect::MapNow, false, false, true)
+        } else {
+            self.ok(Effect::Unmap, false, false, false)
+        }
     }
 
     pub fn focused_output(&self) -> Option<&str> {
@@ -147,6 +180,7 @@ impl Session {
             auto_matched: self.auto_matched,
             presets: presets::names(),
             profiles: self.config.profile_names(),
+            driver: None,
         }
     }
 
@@ -199,11 +233,18 @@ impl Session {
                 let _ = self.mark_hidden();
                 self.ok(Effect::Quit, false, false, false)
             }
+            Request::DriverStart | Request::DriverStop | Request::DriverCalibrate => {
+                self.fail("the daemon did not handle the driver command")
+            }
         }
     }
 
     pub fn on_delay_elapsed(&mut self, generation: u64) -> Outcome {
-        if !self.delay_pending || !self.visible || generation != self.delay_generation {
+        if self.calibration_hold
+            || !self.delay_pending
+            || !self.visible
+            || generation != self.delay_generation
+        {
             return self.ok(Effect::None, false, false, false);
         }
         self.delay_pending = false;
@@ -211,7 +252,7 @@ impl Session {
     }
 
     pub fn on_observation(&mut self, obs: &Observation) -> Outcome {
-        if !self.config.auto.enabled {
+        if self.calibration_hold || !self.config.auto.enabled {
             return self.ok(Effect::None, false, false, false);
         }
         let matched = first_match(&self.config.auto.rules, &obs.windows, &obs.processes).cloned();
@@ -379,7 +420,9 @@ impl Session {
         self.matched_rule = Some(rule.name.clone());
         let delay = rule.delay_ms.unwrap_or(self.settings.start_delay_ms);
         let effect = self.begin_show(delay);
-        self.ok(effect, false, image_changed, true)
+        let mut outcome = self.ok(effect, false, image_changed, true);
+        outcome.start_driver = self.config.driver.autostart;
+        outcome
     }
 
     fn clear_auto_match(&mut self) -> Outcome {
@@ -446,6 +489,10 @@ impl Session {
     fn begin_show(&mut self, delay_ms: u64) -> Effect {
         self.visible = true;
         self.delay_generation = self.delay_generation.wrapping_add(1);
+        if self.calibration_hold {
+            self.delay_pending = false;
+            return Effect::Unmap;
+        }
         if delay_ms == 0 {
             self.delay_pending = false;
             Effect::MapNow
@@ -472,6 +519,7 @@ impl Session {
             redraw,
             reload_image,
             resync,
+            start_driver: false,
             response: Response::ok(self.status_report(true)),
         }
     }
@@ -482,6 +530,7 @@ impl Session {
             redraw: false,
             reload_image: false,
             resync: false,
+            start_driver: false,
             response: Response::fail(message),
         }
     }
@@ -995,5 +1044,70 @@ mod tests {
         assert!(!status.visible);
         assert_eq!(status.aspect, "16:9");
         assert_eq!(status.presets.len(), 6);
+        assert!(status.driver.is_none());
+    }
+
+    #[test]
+    fn auto_show_requests_the_driver_once() {
+        let mut config = Config::default();
+        config.auto.enabled = true;
+        config.auto.rules.push(retro_rule(None, None));
+        config.driver.autostart = true;
+        let mut session = session_with(config);
+        let first = session.on_observation(&retro_obs());
+        assert!(matches!(first.effect, Effect::MapNow));
+        assert!(first.start_driver);
+        let second = session.on_observation(&retro_obs());
+        assert!(!second.start_driver);
+        assert!(matches!(second.effect, Effect::None));
+    }
+
+    #[test]
+    fn auto_show_without_autostart_leaves_the_driver_alone() {
+        let mut config = Config::default();
+        config.auto.enabled = true;
+        config.auto.rules.push(retro_rule(None, None));
+        let mut session = session_with(config);
+        let first = session.on_observation(&retro_obs());
+        assert!(matches!(first.effect, Effect::MapNow));
+        assert!(!first.start_driver);
+    }
+
+    #[test]
+    fn calibration_hides_the_border_and_restores_it() {
+        let mut config = Config::default();
+        config.auto.enabled = true;
+        config.auto.rules.push(retro_rule(None, None));
+        config.driver.autostart = true;
+        let mut session = session_with(config);
+        session.handle(Request::Show);
+        let aspect = session.settings().aspect;
+        assert!(session.should_map());
+        let held = session.begin_calibration();
+        assert!(matches!(held.effect, Effect::Unmap));
+        assert!(!session.should_map());
+        assert_eq!(session.settings().aspect, aspect);
+        let during = session.on_observation(&retro_obs());
+        assert!(!during.start_driver);
+        assert!(matches!(during.effect, Effect::None));
+        assert!(!session.should_map());
+        let shown = session.handle(Request::Show);
+        assert!(matches!(shown.effect, Effect::Unmap));
+        assert!(!session.should_map());
+        let end = session.end_calibration();
+        assert!(matches!(end.effect, Effect::MapNow));
+        assert!(session.should_map());
+        assert_eq!(session.settings().aspect, aspect);
+    }
+
+    #[test]
+    fn hide_during_calibration_stays_hidden() {
+        let mut session = session_with(Config::default());
+        session.handle(Request::Show);
+        session.begin_calibration();
+        session.handle(Request::Hide);
+        let end = session.end_calibration();
+        assert!(matches!(end.effect, Effect::Unmap));
+        assert!(!session.should_map());
     }
 }

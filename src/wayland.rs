@@ -5,7 +5,8 @@ use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aimborder::config::MonitorTarget;
+use aimborder::config::{DriverSettings, MonitorTarget};
+use aimborder::driver::{self, Poll, StartOutcome, Supervisor};
 use aimborder::error::{Error, Result};
 use aimborder::image::{self, RgbaImage, ScaleMode};
 use aimborder::ipc::{self, BoundSocket, Request, Response};
@@ -72,11 +73,24 @@ struct App {
     auto_enabled: Arc<AtomicBool>,
     poll_ms: Arc<AtomicU64>,
     has_process_rules: Arc<AtomicBool>,
+    supervisor: Arc<Supervisor>,
+    calib_token: Option<RegistrationToken>,
 }
 
-struct IpcMsg {
-    request: Request,
-    reply: SyncSender<Response>,
+enum DaemonMsg {
+    Client {
+        request: Request,
+        reply: SyncSender<Response>,
+    },
+    Snapshot {
+        reply: SyncSender<DriverSettings>,
+    },
+    Hold {
+        reply: SyncSender<std::result::Result<(), String>>,
+    },
+    Release {
+        reply: SyncSender<()>,
+    },
 }
 
 pub fn run(session: Session, bound: BoundSocket) -> Result<()> {
@@ -124,9 +138,11 @@ pub fn run(session: Session, bound: BoundSocket) -> Result<()> {
         auto_enabled: Arc::clone(&auto_enabled),
         poll_ms: Arc::clone(&poll_ms),
         has_process_rules: Arc::clone(&has_process_rules),
+        supervisor: Arc::new(Supervisor::new()),
+        calib_token: None,
     };
 
-    let (ipc_tx, ipc_rx) = calloop::channel::channel::<IpcMsg>();
+    let (ipc_tx, ipc_rx) = calloop::channel::channel::<DaemonMsg>();
     let (watch_tx, watch_rx) = calloop::channel::channel::<WatchMsg>();
     loop_handle
         .insert_source(ipc_rx, on_ipc)
@@ -151,9 +167,10 @@ pub fn run(session: Session, bound: BoundSocket) -> Result<()> {
 
     let listener = bound.listener.try_clone()?;
     let ipc_shutdown = Arc::clone(&shutdown);
+    let ipc_supervisor = Arc::clone(&app.supervisor);
     let ipc_thread = std::thread::Builder::new()
         .name("aimborder-ipc".into())
-        .spawn(move || ipc_loop(listener, ipc_tx, ipc_shutdown))
+        .spawn(move || ipc_loop(listener, ipc_tx, ipc_shutdown, ipc_supervisor))
         .map_err(|err| Error::new(format!("ipc thread: {err}")))?;
     let watch_thread = watcher::spawn(
         WatchControl {
@@ -174,19 +191,51 @@ pub fn run(session: Session, bound: BoundSocket) -> Result<()> {
     app.unmap_all();
     let _ = app.conn.flush();
     shutdown.store(true, Ordering::SeqCst);
+    app.restore_driver_after_shutdown();
     let _ = ipc_thread.join();
     let _ = watch_thread.join();
     drop(bound);
     Ok(())
 }
 
-fn on_ipc(event: calloop::channel::Event<IpcMsg>, _meta: &mut (), app: &mut App) {
+fn on_ipc(event: calloop::channel::Event<DaemonMsg>, _meta: &mut (), app: &mut App) {
     let calloop::channel::Event::Msg(msg) = event else {
         return;
     };
-    let outcome = app.session.handle(msg.request);
-    let _ = msg.reply.send(outcome.response.clone());
-    app.apply(outcome);
+    match msg {
+        DaemonMsg::Client { request, reply } => {
+            let outcome = app.session.handle(request);
+            let start = outcome.start_driver;
+            let _ = reply.send(outcome.response.clone());
+            app.apply(outcome);
+            if start {
+                app.kick_driver();
+            }
+        }
+        DaemonMsg::Snapshot { reply } => {
+            let _ = reply.send(app.session.driver_settings());
+        }
+        DaemonMsg::Hold { reply } => {
+            let outcome = app.session.begin_calibration();
+            let ok = outcome.response.ok;
+            let err = outcome.response.error.clone();
+            app.apply(outcome);
+            if ok {
+                app.arm_calib_watch();
+            }
+            let _ = reply.send(if ok {
+                Ok(())
+            } else {
+                Err(err.unwrap_or_else(|| "calibration is already running".to_string()))
+            });
+        }
+        DaemonMsg::Release { reply } => {
+            app.disarm_calib_watch();
+            let outcome = app.session.end_calibration();
+            app.apply(outcome);
+            let _ = reply.send(());
+        }
+    }
 }
 
 fn on_watch(event: calloop::channel::Event<WatchMsg>, _meta: &mut (), app: &mut App) {
@@ -206,15 +255,20 @@ fn on_watch(event: calloop::channel::Event<WatchMsg>, _meta: &mut (), app: &mut 
         WatchMsg::Snapshot(Err(err)) => warn!("auto watcher: {err}"),
         WatchMsg::Snapshot(Ok(observation)) => {
             let outcome = app.session.on_observation(&observation);
+            let start = outcome.start_driver;
             app.apply(outcome);
+            if start {
+                app.kick_driver();
+            }
         }
     }
 }
 
 fn ipc_loop(
     listener: std::os::unix::net::UnixListener,
-    tx: Sender<IpcMsg>,
+    tx: Sender<DaemonMsg>,
     shutdown: Arc<AtomicBool>,
+    supervisor: Arc<Supervisor>,
 ) {
     if let Err(err) = listener.set_nonblocking(true) {
         error!("ipc listen: {err}");
@@ -229,24 +283,7 @@ fn ipc_loop(
                     continue;
                 }
                 let response = match ipc::read_request(&mut stream) {
-                    Ok(request) => {
-                        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-                        if tx
-                            .send(IpcMsg {
-                                request,
-                                reply: reply_tx,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                        match reply_rx
-                            .recv_timeout(Duration::from_secs(aimborder::limits::IPC_TIMEOUT_SECS))
-                        {
-                            Ok(response) => response,
-                            Err(_) => Response::fail("daemon did not answer in time"),
-                        }
-                    }
+                    Ok(request) => answer_request(&tx, &shutdown, &supervisor, request),
                     Err(err) => Response::fail(err.to_string()),
                 };
                 let _ = ipc::write_response(&mut stream, &response);
@@ -261,6 +298,186 @@ fn ipc_loop(
             }
         }
     }
+}
+
+fn answer_request(
+    tx: &Sender<DaemonMsg>,
+    shutdown: &AtomicBool,
+    supervisor: &Supervisor,
+    request: Request,
+) -> Response {
+    if shutdown.load(Ordering::SeqCst) {
+        return Response::fail("daemon is shutting down");
+    }
+    match request {
+        Request::DriverStart => driver_start(tx, supervisor),
+        Request::DriverStop => driver_stop(tx, supervisor),
+        Request::DriverCalibrate => driver_calibrate(tx, supervisor),
+        Request::Status => driver_status(tx, supervisor),
+        other => forward_client(tx, other),
+    }
+}
+
+fn driver_start(tx: &Sender<DaemonMsg>, supervisor: &Supervisor) -> Response {
+    if supervisor.is_busy() {
+        return Response::fail("calibration is in progress");
+    }
+    let settings = match snapshot(tx) {
+        Ok(settings) => settings,
+        Err(err) => return Response::fail(err),
+    };
+    match driver::start_normal(&settings, &|| supervisor.is_busy()) {
+        Ok(StartOutcome::Started(child)) => {
+            supervisor.track(child);
+            supervisor.note_running();
+            Response::done("driver started")
+        }
+        Ok(StartOutcome::AlreadyRunning) => {
+            supervisor.note_running();
+            Response::done("driver is already running")
+        }
+        Err(err) => {
+            supervisor.set_error(err.to_string());
+            Response::fail(err.to_string())
+        }
+    }
+}
+
+fn driver_stop(tx: &Sender<DaemonMsg>, supervisor: &Supervisor) -> Response {
+    let was_busy = supervisor.cancel();
+    let settings = match snapshot(tx) {
+        Ok(settings) => settings,
+        Err(err) => {
+            if was_busy {
+                let _ = release_border(tx);
+            }
+            return Response::fail(err);
+        }
+    };
+    let result = driver::stop_driver(&settings);
+    supervisor.reap_children();
+    if was_busy {
+        let _ = release_border(tx);
+    }
+    match result {
+        Ok(message) => Response::done(message),
+        Err(err) => Response::fail(err.to_string()),
+    }
+}
+
+fn driver_calibrate(tx: &Sender<DaemonMsg>, supervisor: &Supervisor) -> Response {
+    if supervisor.is_busy() {
+        return Response::fail("calibration is already running");
+    }
+    let settings = match snapshot(tx) {
+        Ok(settings) => settings,
+        Err(err) => return Response::fail(err),
+    };
+    let plan = match driver::plan_calibration(&settings) {
+        Ok(plan) => plan,
+        Err(err) => return Response::fail(err.to_string()),
+    };
+    if let Err(err) = supervisor.begin(plan.restart_normal) {
+        return Response::fail(err.to_string());
+    }
+    if let Err(err) = hold_border(tx) {
+        let _ = supervisor.abort();
+        return Response::fail(err);
+    }
+    match driver::launch_calibration(&settings, &|| supervisor.is_preparing()) {
+        Ok(Some(spawned)) => {
+            if supervisor.mark_live(spawned.child, spawned.identity) {
+                Response::done("Calibration started. The border stays hidden until it finishes.")
+            } else {
+                let _ = release_border(tx);
+                Response::fail("calibration was cancelled")
+            }
+        }
+        Ok(None) => {
+            let _ = supervisor.abort();
+            let _ = release_border(tx);
+            Response::fail("calibration was cancelled")
+        }
+        Err(err) => {
+            let restart = supervisor.abort();
+            let _ = release_border(tx);
+            if restart {
+                restart_normal(&settings, supervisor);
+            }
+            supervisor.set_error(err.to_string());
+            Response::fail(err.to_string())
+        }
+    }
+}
+
+fn driver_status(tx: &Sender<DaemonMsg>, supervisor: &Supervisor) -> Response {
+    supervisor.reap_children();
+    let mut response = forward_client(tx, Request::Status);
+    let settings = snapshot(tx).ok();
+    if let Some(status) = response.status.as_mut() {
+        status.driver = Some(match &settings {
+            Some(settings) => {
+                let report =
+                    driver::query_live(settings, supervisor.is_busy(), &supervisor.last_error());
+                if report.state == "running" || report.state == "calibrating" {
+                    supervisor.note_running();
+                }
+                report
+            }
+            None => driver::DriverStatus {
+                state: "unavailable".into(),
+                autostart: false,
+                message: "driver status is unavailable".into(),
+            },
+        });
+    }
+    response
+}
+
+fn restart_normal(settings: &DriverSettings, supervisor: &Supervisor) {
+    match driver::start_normal(settings, &|| supervisor.is_busy()) {
+        Ok(StartOutcome::Started(child)) => {
+            supervisor.track(child);
+            supervisor.note_running();
+        }
+        Ok(StartOutcome::AlreadyRunning) => supervisor.note_running(),
+        Err(err) => {
+            warn!("lightgun driver restart: {err}");
+            supervisor.set_error(err.to_string());
+        }
+    }
+}
+
+fn forward_client(tx: &Sender<DaemonMsg>, request: Request) -> Response {
+    match call_wayland(tx, |reply| DaemonMsg::Client { request, reply }) {
+        Ok(response) => response,
+        Err(err) => Response::fail(err),
+    }
+}
+
+fn snapshot(tx: &Sender<DaemonMsg>) -> std::result::Result<DriverSettings, String> {
+    call_wayland(tx, |reply| DaemonMsg::Snapshot { reply })
+}
+
+fn hold_border(tx: &Sender<DaemonMsg>) -> std::result::Result<(), String> {
+    call_wayland(tx, |reply| DaemonMsg::Hold { reply })?
+}
+
+fn release_border(tx: &Sender<DaemonMsg>) -> std::result::Result<(), String> {
+    call_wayland(tx, |reply| DaemonMsg::Release { reply })
+}
+
+fn call_wayland<T: Send>(
+    tx: &Sender<DaemonMsg>,
+    build: impl FnOnce(SyncSender<T>) -> DaemonMsg,
+) -> std::result::Result<T, String> {
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+    if tx.send(build(reply_tx)).is_err() {
+        return Err("daemon is shutting down".to_string());
+    }
+    reply_rx
+        .recv_timeout(Duration::from_secs(aimborder::limits::IPC_TIMEOUT_SECS))
+        .map_err(|_| "daemon did not answer in time".to_string())
 }
 
 impl App {
@@ -327,6 +544,80 @@ impl App {
     fn cancel_delay(&mut self) {
         if let Some(token) = self.delay_token.take() {
             self.loop_handle.remove(token);
+        }
+    }
+
+    fn disarm_calib_watch(&mut self) {
+        if let Some(token) = self.calib_token.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    fn arm_calib_watch(&mut self) {
+        self.disarm_calib_watch();
+        let timer = Timer::from_duration(Duration::from_millis(200));
+        match self.loop_handle.insert_source(timer, |_deadline, _, app| {
+            match app.supervisor.poll() {
+                Poll::Pending => TimeoutAction::ToDuration(Duration::from_millis(200)),
+                Poll::Idle => TimeoutAction::Drop,
+                Poll::Ended { restart } => {
+                    app.disarm_token_only();
+                    let outcome = app.session.end_calibration();
+                    app.apply(outcome);
+                    if restart {
+                        app.kick_driver();
+                    }
+                    TimeoutAction::Drop
+                }
+            }
+        }) {
+            Ok(token) => self.calib_token = Some(token),
+            Err(err) => error!("calibration timer: {err}"),
+        }
+    }
+
+    fn disarm_token_only(&mut self) {
+        self.calib_token = None;
+    }
+
+    fn kick_driver(&self) {
+        let settings = self.session.driver_settings();
+        let supervisor = Arc::clone(&self.supervisor);
+        let _ = std::thread::Builder::new()
+            .name("aimborder-driver".into())
+            .spawn(move || {
+                if supervisor.is_busy() {
+                    return;
+                }
+                match driver::start_normal(&settings, &|| supervisor.is_busy()) {
+                    Ok(StartOutcome::Started(child)) => {
+                        supervisor.track(child);
+                        supervisor.note_running();
+                    }
+                    Ok(StartOutcome::AlreadyRunning) => supervisor.note_running(),
+                    Err(err) => {
+                        warn!("lightgun driver auto-start: {err}");
+                        supervisor.set_error(err.to_string());
+                    }
+                }
+            });
+    }
+
+    fn restore_driver_after_shutdown(&mut self) {
+        let Some(restart) = self.supervisor.take_shutdown_restart() else {
+            return;
+        };
+        let settings = self.session.driver_settings();
+        if let Err(err) = driver::stop_driver(&settings) {
+            warn!("lightgun driver shutdown: {err}");
+        }
+        self.supervisor.reap_children();
+        if restart {
+            match driver::start_normal(&settings, &|| false) {
+                Ok(StartOutcome::Started(child)) => drop(child),
+                Ok(StartOutcome::AlreadyRunning) => {}
+                Err(err) => warn!("lightgun driver restart: {err}"),
+            }
         }
     }
 

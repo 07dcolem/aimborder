@@ -3,6 +3,7 @@
 mod color;
 pub mod config;
 mod cycle;
+pub mod driver;
 pub mod error;
 mod fsutil;
 mod hyprland;

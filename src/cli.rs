@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use aimborder::config;
+use aimborder::driver::{self, StartOutcome};
 use aimborder::error::{Error, Result};
 use aimborder::ipc::{self, Request, Response, StatusReport};
 use aimborder::limits::DAEMON_WAIT_SECS;
@@ -92,6 +93,29 @@ enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+    /// Control the lightgun driver. The folder comes from the config file.
+    Driver {
+        #[command(subcommand)]
+        action: DriverAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DriverAction {
+    /// Start the driver if it is not already running.
+    Start,
+    /// Stop the driver this program can identify.
+    Stop,
+    /// Print driver status. Does not start the daemon or the driver.
+    Status,
+    /// Run calibration. The daemon hides AimBorder's border until it finishes.
+    Calibrate,
+    /// Remember whether per-game auto-show may start the driver.
+    Autostart {
+        /// `on` or `off`.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
     },
 }
 
@@ -182,6 +206,7 @@ pub fn run() -> Result<()> {
         }
         Commands::Quit => quit(),
         Commands::Config { action } => config_command(config.as_deref(), action),
+        Commands::Driver { action } => driver_command(config.as_deref(), action),
     }
 }
 
@@ -217,7 +242,12 @@ fn quit() -> Result<()> {
 }
 
 fn status(config: Option<&Path>, json: bool) -> Result<()> {
-    let report = if let Some(sock) = running_socket()? {
+    let report = fetch_status(config)?;
+    print_status(&report, json)
+}
+
+fn fetch_status(config: Option<&Path>) -> Result<StatusReport> {
+    let mut report = if let Some(sock) = running_socket()? {
         let response = exchange(&sock, Request::Status)?;
         response
             .status
@@ -227,7 +257,75 @@ fn status(config: Option<&Path>, json: bool) -> Result<()> {
         let loaded = config::load_config(&path)?;
         Session::new(path, loaded).status_report(false)
     };
-    print_status(&report, json)
+    if report.driver.is_none() {
+        let path = paths::resolve_config_path(config)?;
+        let loaded = config::load_config(&path).unwrap_or_default();
+        report.driver = Some(driver::query(&loaded.driver));
+    }
+    Ok(report)
+}
+
+fn driver_command(config: Option<&Path>, action: DriverAction) -> Result<()> {
+    match action {
+        DriverAction::Status => {
+            let report = fetch_status(config)?;
+            let Some(driver) = report.driver else {
+                return Err(Error::new("driver status is unavailable"));
+            };
+            println!("driver: {}", driver.state);
+            println!("driver_autostart: {}", driver.autostart);
+            if !driver.message.is_empty() {
+                println!("driver_message: {}", driver.message);
+            }
+            Ok(())
+        }
+        DriverAction::Start => {
+            if let Some(sock) = running_socket()? {
+                return exchange_message(&sock, Request::DriverStart);
+            }
+            let loaded = load_settings(config)?;
+            match driver::start_normal(&loaded, &|| false)? {
+                StartOutcome::Started(child) => {
+                    drop(child);
+                    println!("driver started");
+                }
+                StartOutcome::AlreadyRunning => println!("driver is already running"),
+            }
+            Ok(())
+        }
+        DriverAction::Stop => {
+            if let Some(sock) = running_socket()? {
+                return exchange_message(&sock, Request::DriverStop);
+            }
+            let loaded = load_settings(config)?;
+            let message = driver::stop_driver(&loaded)?;
+            println!("{message}");
+            Ok(())
+        }
+        DriverAction::Calibrate => {
+            let sock = ensure_daemon(config)?;
+            exchange_message(&sock, Request::DriverCalibrate)
+        }
+        DriverAction::Autostart { state } => {
+            let enabled = state == "on";
+            let path = paths::resolve_config_path(config)?;
+            let runtime = paths::runtime_dir()?;
+            {
+                let _lock = driver::acquire_lock_in(&runtime)?;
+                config::write_driver_autostart(&path, enabled)?;
+            }
+            if let Some(sock) = running_socket()? {
+                exchange(&sock, Request::Reload)?;
+            }
+            println!("driver auto-start {}", if enabled { "on" } else { "off" });
+            Ok(())
+        }
+    }
+}
+
+fn load_settings(config: Option<&Path>) -> Result<config::DriverSettings> {
+    let path = paths::resolve_config_path(config)?;
+    Ok(config::load_config(&path)?.driver)
 }
 
 fn print_status(status: &StatusReport, json: bool) -> Result<()> {
@@ -254,6 +352,21 @@ fn print_status(status: &StatusReport, json: bool) -> Result<()> {
     println!("auto_matched: {}", status.auto_matched);
     println!("presets: {}", status.presets.join(", "));
     println!("profiles: {}", status.profiles.join(", "));
+    if let Some(driver) = &status.driver {
+        println!("driver: {}", driver.state);
+        println!("driver_autostart: {}", driver.autostart);
+        if !driver.message.is_empty() {
+            println!("driver_message: {}", driver.message);
+        }
+    }
+    Ok(())
+}
+
+fn exchange_message(sock: &Path, request: Request) -> Result<()> {
+    let response = exchange(sock, request)?;
+    if let Some(message) = response.message {
+        println!("{message}");
+    }
     Ok(())
 }
 

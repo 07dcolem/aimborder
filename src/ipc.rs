@@ -56,6 +56,12 @@ pub enum Request {
     Status,
     Reload,
     Quit,
+    /// Start the lightgun driver if it is not already running.
+    DriverStart,
+    /// Stop the lightgun driver AimBorder can identify.
+    DriverStop,
+    /// Hide the border, run calibration, then restore the previous state.
+    DriverCalibrate,
 }
 
 impl Request {
@@ -130,6 +136,9 @@ pub struct StatusReport {
     pub auto_matched: bool,
     pub presets: Vec<String>,
     pub profiles: Vec<String>,
+    /// Absent when an older daemon does not report the lightgun driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<crate::driver::DriverStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,6 +148,9 @@ pub struct Response {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusReport>,
+    /// Short success text for driver commands. Empty for border commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 impl Response {
@@ -147,6 +159,7 @@ impl Response {
             ok: true,
             error: None,
             status: Some(status),
+            message: None,
         }
     }
 
@@ -155,6 +168,16 @@ impl Response {
             ok: false,
             error: Some(message.into()),
             status: None,
+            message: None,
+        }
+    }
+
+    pub fn done(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            status: None,
+            message: Some(message.into()),
         }
     }
 }
@@ -404,6 +427,7 @@ mod tests {
                 auto_matched: false,
                 presets: vec!["default".into()],
                 profiles: vec![],
+                driver: None,
             };
             write_response(&mut stream, &Response::ok(status)).unwrap();
         });

@@ -49,13 +49,15 @@ aimborder set [--primary-color HEX] [--primary-width PCT]
                [--image PATH | --clear-image] [--monitor TARGET]
                [--delay-ms MS] [--auto BOOL] [--save]
 aimborder status [--json]
+aimborder driver start|stop|status|calibrate
+aimborder driver autostart on|off
 aimborder reload
 aimborder quit
 aimborder config init [--force]
 aimborder config path
 ```
 
-`show`, `toggle`, `cycle`, `preset`, `profile`, and `set` start a detached daemon when one is not already running. `hide` does nothing successfully when the daemon is stopped. `status` never starts the daemon; a stopped daemon reports `running: false` and `visible: false`.
+`show`, `toggle`, `cycle`, `preset`, `profile`, and `set` start a detached daemon when one is not already running. `hide` does nothing successfully when the daemon is stopped. `status` never starts the daemon or the lightgun driver. A stopped daemon reports `running: false` and `visible: false`. `status --json` includes a `driver` object when this version of the program is answering.
 
 `cycle` walks off, then 16:9, then 4:3, then off. A hidden border always counts as off, so the next step is 16:9.
 
@@ -113,6 +115,10 @@ width_percent = 1.2
 enabled = true
 color = "#000000"
 width_percent = 2.0
+
+[driver]
+# path = "~/Games/SindenLightgun/Lightgun"
+autostart = false
 ```
 
 Widths are a percentage of the output height. On a HiDPI output the percentage is applied to the physical pixel height, which is what the camera sees.
@@ -147,6 +153,28 @@ Set `[auto] enabled = true` and add `[[auto.rules]]`. A rule matches when every 
 On Hyprland, AimBorder watches `.socket2.sock` for `openwindow>>`, `closewindow>>`, and `windowtitlev2>>`, and reads `j/clients` for the current window list. Process rules, and sessions without Hyprland, also scan `/proc/<pid>/comm` and `/proc/<pid>/cmdline`.
 
 When a rule matches, its optional `preset`, `profile`, and `delay_ms` are applied and the border is shown. When the last matching window or process is gone, the border is hidden only if auto-show was what displayed it. Hiding by hand is left alone until that game closes and a later match starts.
+
+## Lightgun driver
+
+AimBorder can start, stop, and calibrate the Sinden Lightgun Linux driver. It does not include that software. The program is `LightgunMono.exe` in its own folder, started by `/usr/bin/mono`. Normal play passes no extra arguments. Calibration passes `sdl`. AimBorder does not pass `joystick` or `steam`.
+
+```toml
+[driver]
+# path = "~/Games/SindenLightgun/Lightgun"
+autostart = false
+```
+
+`path` is only the folder. The interpreter, the program name, and the arguments stay fixed. A leading `~/` is expanded. When `path` is unset, AimBorder looks at the top level of `~/Games` for real directories whose names start with `SindenLightgun`, then checks the known layouts in each release. It does not follow symlinks and it does not scan the rest of your games. Several releases that each contain the driver are reported as ambiguous. A `path` you set is used as written: a missing folder, a symlink, or a folder without `LightgunMono.exe` fails.
+
+`aimborder driver start` starts the driver when no matching copy is already running. That includes a copy you started yourself with `mono LightgunMono.exe`. A second start, including two starts at the same time, does not create another process. `aimborder driver stop` signals only a process whose exact arguments, working directory, and user id match that driver. It sends `SIGTERM`, waits briefly, and escalates only for that same process. It does not use the driver's bundled stop script.
+
+The driver stays running across an AimBorder daemon restart. It is started in its own process group with standard input and output closed, so a short client command cannot kill it or fill a pipe. After a restart, AimBorder finds it again from its command line, working directory, and user id. Stop still checks the pidfd, start time, and user id before signaling, so a recycled pid is left alone.
+
+`aimborder driver status` is read-only. `state` in the status JSON is `stopped`, `running`, `calibrating`, or `unavailable`.
+
+`aimborder driver calibrate` returns as soon as the daemon has taken over. The daemon hides AimBorder's border while calibration runs, because the calibration window draws its own border, and puts the previous border back when calibration exits, fails to launch, crashes, is stopped, or the daemon shuts down. A visible border comes back with the same aspect and settings. A hidden border stays hidden. Auto-show does not map the border over the calibration window. If the normal driver was running, AimBorder stops it, runs calibration, and starts it again afterwards. If it was already stopped, it stays stopped. `aimborder driver stop` during calibration leaves it stopped. A second calibrate request does not start another copy.
+
+`aimborder driver autostart on` and `off` write `[driver] autostart` in `config.toml`. Other settings and comments stay in place. A missing config file is created from the commented default. This command does not start the daemon or the driver. When auto-start is on, per-game auto-show starts the driver once for that show transition if it is not already running. A failed start is reported and leaves the border as it is. AimBorder leaves the driver running when a game closes or the border hides.
 
 ## Hyprland keybind
 

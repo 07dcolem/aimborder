@@ -122,11 +122,22 @@ pub struct Profile {
     pub start_delay_ms: Option<u64>,
 }
 
+/// Folder of a lightgun driver, and whether auto-show may start it.
+///
+/// `path` is the directory that contains `LightgunMono.exe`. The interpreter
+/// and the program name are fixed. `None` means search under `~/Games`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DriverSettings {
+    pub path: Option<String>,
+    pub autostart: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Config {
     pub settings: Settings,
     pub auto: AutoConfig,
     pub profiles: BTreeMap<String, Profile>,
+    pub driver: DriverSettings,
 }
 
 pub const DEFAULT_TEMPLATE: &str = r##"# AimBorder configuration
@@ -182,6 +193,14 @@ poll_interval_ms = 1000
 # enabled = true
 # color = "#000000"
 # width_percent = 2.0
+
+[driver]
+# Folder that contains LightgunMono.exe. Leave unset to search ~/Games.
+# The interpreter and the program name stay fixed. A leading ~/ is expanded.
+# path = "~/Games/SindenLightgun/Lightgun"
+# Start the driver once when per-game auto-show turns the border on.
+# The driver is not stopped when the game closes or the border hides.
+autostart = false
 "##;
 
 impl Config {
@@ -405,6 +424,8 @@ struct FileConfig {
     outer: OuterFile,
     aspect: AspectFile,
     auto: AutoFile,
+    #[serde(default)]
+    driver: DriverFile,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     profiles: BTreeMap<String, ProfileFile>,
 }
@@ -473,6 +494,14 @@ struct AutoFile {
     enabled: bool,
     poll_interval_ms: u64,
     rules: Vec<RuleFile>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct DriverFile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    autostart: bool,
 }
 
 impl Default for AutoFile {
@@ -589,6 +618,10 @@ impl FileConfig {
                     })
                     .collect(),
             },
+            driver: DriverFile {
+                path: config.driver.path.clone(),
+                autostart: config.driver.autostart,
+            },
             profiles: config
                 .profiles
                 .iter()
@@ -673,8 +706,150 @@ impl FileConfig {
                 rules,
             },
             profiles,
+            driver: normalize_driver(self.driver)?,
         })
     }
+}
+
+fn normalize_driver(file: DriverFile) -> Result<DriverSettings> {
+    let path = match file.path {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > 4096
+                || trimmed.chars().any(|ch| ch == '\0' || ch.is_control())
+            {
+                Err(Error::new(
+                    "driver path contains a forbidden character or is too long",
+                ))?
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+    Ok(DriverSettings {
+        path,
+        autostart: file.autostart,
+    })
+}
+
+/// Change `autostart` in `[driver]` and leave every other line alone.
+pub fn set_autostart_text(text: &str, enabled: bool) -> Result<String> {
+    let value = if enabled { "true" } else { "false" };
+    let ends_with_newline = text.ends_with('\n');
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    if ends_with_newline && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    let header = lines
+        .iter()
+        .position(|line| section_name(line) == Some("driver"));
+    let Some(header) = header else {
+        if lines.iter().any(|line| !line.is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("[driver]".to_string());
+        lines.push(format!("autostart = {value}"));
+        return finish_autostart(lines);
+    };
+    let section_end = lines
+        .iter()
+        .enumerate()
+        .skip(header + 1)
+        .find_map(|(index, line)| section_name(line).map(|_| index))
+        .unwrap_or(lines.len());
+    if let Some(index) = lines[header + 1..section_end]
+        .iter()
+        .position(|line| is_autostart_assignment(line))
+    {
+        let index = header + 1 + index;
+        let comment = split_toml_comment(&lines[index]).1;
+        let mut updated = format!("autostart = {value}");
+        if let Some(comment) = comment {
+            if !comment.starts_with(' ') {
+                updated.push(' ');
+            }
+            updated.push_str(comment);
+        }
+        lines[index] = updated;
+    } else {
+        lines.insert(header + 1, format!("autostart = {value}"));
+    }
+    finish_autostart(lines)
+}
+
+fn finish_autostart(lines: Vec<String>) -> Result<String> {
+    let mut text = lines.join("\n");
+    text.push('\n');
+    Config::from_toml_str(&text)?;
+    Ok(text)
+}
+
+fn section_name(line: &str) -> Option<&str> {
+    let (code, _) = split_toml_comment(line);
+    let trimmed = code.trim();
+    let name = trimmed.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if name.is_empty() || name.contains('[') || name.contains(']') {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn is_autostart_assignment(line: &str) -> bool {
+    let (code, _) = split_toml_comment(line);
+    let code = code.trim();
+    let Some(rest) = code.strip_prefix("autostart") else {
+        return false;
+    };
+    rest.trim_start().starts_with('=')
+}
+
+fn split_toml_comment(line: &str) -> (&str, Option<&str>) {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (index, ch) in line.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return (&line[..index], Some(&line[index..])),
+            _ => {}
+        }
+    }
+    (line, None)
+}
+
+/// Publish `autostart` without rewriting the rest of an existing config.
+///
+/// The caller holds the driver lock. A missing file becomes the commented
+/// default config with the requested value. A symlink is left untouched.
+pub fn write_driver_autostart(path: &Path, enabled: bool) -> Result<()> {
+    let existing = match fsutil::read_limited(path, MAX_CONFIG_BYTES) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.to_string().contains("No such file") || !path.exists() => None,
+        Err(err) => return Err(err),
+    };
+    let current = match &existing {
+        Some(bytes) => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| Error::new(format!("{} is not valid UTF-8", path.display())))?;
+            Config::from_toml_str(text)?;
+            text.to_string()
+        }
+        None => DEFAULT_TEMPLATE.to_string(),
+    };
+    let updated = set_autostart_text(&current, enabled)?;
+    if let Some(previous) = &existing {
+        let again = fsutil::read_limited(path, MAX_CONFIG_BYTES)?;
+        if again.as_slice() != previous.as_slice() {
+            return Err(Error::new(
+                "config changed while updating driver auto-start; left it unchanged",
+            ));
+        }
+    }
+    fsutil::write_private_file(path, updated.as_bytes())
 }
 
 impl ProfileFile {
@@ -903,5 +1078,45 @@ mod tests {
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(MAX_CONFIG_BYTES + 1).unwrap();
         assert!(load_config(&path).is_err());
+    }
+
+    #[test]
+    fn missing_driver_section_keeps_the_old_config() {
+        let text = "monitor = \"focused\"\nstart_delay_ms = 0\n";
+        let config = Config::from_toml_str(text).unwrap();
+        assert!(config.driver.path.is_none());
+        assert!(!config.driver.autostart);
+        assert_eq!(config.settings.monitor, MonitorTarget::Focused);
+    }
+
+    #[test]
+    fn autostart_edit_preserves_comments_and_other_keys() {
+        let text = "# note\nmonitor = \"DP-1\"\n\n[driver]\n# keep this\nautostart = false # inline\npath = \"/tmp/Lightgun\"\n";
+        let updated = set_autostart_text(text, true).unwrap();
+        assert!(updated.contains("# note"), "{updated}");
+        assert!(updated.contains("monitor = \"DP-1\""), "{updated}");
+        assert!(updated.contains("# keep this"), "{updated}");
+        assert!(updated.contains("autostart = true # inline"), "{updated}");
+        assert!(updated.contains("path = \"/tmp/Lightgun\""), "{updated}");
+        let parsed = Config::from_toml_str(&updated).unwrap();
+        assert!(parsed.driver.autostart);
+        assert_eq!(parsed.driver.path.as_deref(), Some("/tmp/Lightgun"));
+    }
+
+    #[test]
+    fn autostart_write_creates_a_missing_file_and_updates_an_existing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aimborder").join("config.toml");
+        write_driver_autostart(&path, true).unwrap();
+        let created = std::fs::read_to_string(&path).unwrap();
+        assert!(created.contains("autostart = true"), "{created}");
+        assert!(created.contains("# AimBorder configuration"), "{created}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        write_driver_autostart(&path, false).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("autostart = false"), "{updated}");
+        assert!(updated.contains("# AimBorder configuration"), "{updated}");
+        assert!(!load_config(&path).unwrap().driver.autostart);
     }
 }
