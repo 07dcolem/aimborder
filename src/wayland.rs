@@ -441,6 +441,11 @@ impl App {
         let Some(border) = self.borders.get(index) else {
             return;
         };
+        // wlr-layer-shell rejects a buffer attached before the first configure.
+        // create_border commits with no buffer; configure() draws once it arrives.
+        if !border.configured {
+            return;
+        }
         if border.logical_w == 0 || border.logical_h == 0 {
             return;
         }
