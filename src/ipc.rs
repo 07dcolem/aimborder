@@ -62,6 +62,12 @@ pub enum Request {
     DriverStop,
     /// Hide the border, run calibration, then restore the previous state.
     DriverCalibrate,
+    /// Change only the daemon's driver auto-start flag.
+    ///
+    /// Unlike `Reload`, this leaves live border settings and visibility alone.
+    DriverAutostart {
+        enabled: bool,
+    },
 }
 
 impl Request {

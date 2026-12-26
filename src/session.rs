@@ -233,6 +233,7 @@ impl Session {
                 let _ = self.mark_hidden();
                 self.ok(Effect::Quit, false, false, false)
             }
+            Request::DriverAutostart { enabled } => self.set_driver_autostart(enabled),
             Request::DriverStart | Request::DriverStop | Request::DriverCalibrate => {
                 self.fail("the daemon did not handle the driver command")
             }
@@ -371,6 +372,12 @@ impl Session {
             reload_image,
             monitor_changed || redraw,
         )
+    }
+
+    /// Update the in-memory auto-start flag without rebuilding the border.
+    fn set_driver_autostart(&mut self, enabled: bool) -> Outcome {
+        self.config.driver.autostart = enabled;
+        self.ok(Effect::None, false, false, false)
     }
 
     fn reload(&mut self) -> Outcome {
@@ -1109,5 +1116,97 @@ mod tests {
         let end = session.end_calibration();
         assert!(matches!(end.effect, Effect::Unmap));
         assert!(!session.should_map());
+    }
+
+    #[test]
+    fn driver_autostart_keeps_unsaved_border_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = Config::default();
+        config.driver.path = Some("lightgun-folder".into());
+        config.profiles.insert("night".into(), Profile::default());
+        config::save_config(&path, &config).unwrap();
+        let mut session = Session::new(path, config);
+        session.handle(Request::Profile {
+            name: "night".into(),
+        });
+        let updated = session.handle(Request::Set {
+            primary_color: None,
+            primary_width: Some(4.5),
+            outer_enabled: Some(false),
+            outer_color: None,
+            outer_width: Some(1.0),
+            aspect: Some("4:3".into()),
+            sidebar_color: None,
+            image: None,
+            clear_image: false,
+            monitor: None,
+            delay_ms: None,
+            auto: Some(true),
+            save: false,
+        });
+        assert!(updated.response.ok, "{:?}", updated.response.error);
+        assert!(!session.status_report(true).visible);
+
+        let enabled = session.handle(Request::DriverAutostart { enabled: true });
+        assert!(enabled.response.ok, "{:?}", enabled.response.error);
+        assert!(matches!(enabled.effect, Effect::None));
+        assert!(!enabled.redraw);
+        assert!(!enabled.reload_image);
+        assert!(!enabled.resync);
+        assert!(!enabled.start_driver);
+        assert!(session.driver_settings().autostart);
+        assert_eq!(
+            session.driver_settings().path.as_deref(),
+            Some("lightgun-folder")
+        );
+        assert_eq!(session.settings().aspect, AspectMode::FourThree);
+        assert_eq!(session.settings().primary_width_percent, 4.5);
+        assert_eq!(session.settings().outer_width_percent, 1.0);
+        assert!(!session.settings().outer_enabled);
+        assert!(session.auto_enabled());
+        assert!(!session.status_report(true).visible);
+        assert_eq!(
+            session.status_report(true).profile.as_deref(),
+            Some("night")
+        );
+        let reported = enabled.response.status.unwrap();
+        assert_eq!(reported.aspect, "4:3");
+        assert!(!reported.visible);
+        assert!(reported.auto_enabled);
+        assert_eq!(reported.primary_width, 4.5);
+
+        session.handle(Request::Show);
+        assert!(session.should_map());
+        session.begin_calibration();
+        let during = session.handle(Request::DriverAutostart { enabled: false });
+        assert!(matches!(during.effect, Effect::None));
+        assert!(!during.redraw && !during.resync);
+        assert!(!session.driver_settings().autostart);
+        assert!(!session.should_map());
+        assert!(session.status_report(true).visible);
+        assert_eq!(session.settings().aspect, AspectMode::FourThree);
+        assert!(session.auto_enabled());
+        let restored = session.end_calibration();
+        assert!(matches!(restored.effect, Effect::MapNow));
+        assert!(session.should_map());
+        assert_eq!(session.settings().primary_width_percent, 4.5);
+        session.handle(Request::DriverAutostart { enabled: true });
+        assert!(session.driver_settings().autostart);
+        assert_eq!(session.settings().aspect, AspectMode::FourThree);
+
+        let reloaded = session.handle(Request::Reload);
+        assert!(reloaded.response.ok, "{:?}", reloaded.response.error);
+        assert!(session.status_report(true).visible);
+        assert_eq!(session.settings().aspect, AspectMode::SixteenNine);
+        assert_eq!(session.settings().primary_width_percent, 2.0);
+        assert_eq!(session.settings().outer_width_percent, 3.0);
+        assert!(session.settings().outer_enabled);
+        assert!(!session.auto_enabled());
+        assert!(!session.driver_settings().autostart);
+        assert_eq!(
+            session.driver_settings().path.as_deref(),
+            Some("lightgun-folder")
+        );
     }
 }

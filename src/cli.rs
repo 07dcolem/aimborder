@@ -112,6 +112,9 @@ enum DriverAction {
     /// Run calibration. The daemon hides AimBorder's border until it finishes.
     Calibrate,
     /// Remember whether per-game auto-show may start the driver.
+    ///
+    /// When the daemon is running, this updates that flag only. It does not
+    /// reload the border.
     Autostart {
         /// `on` or `off`.
         #[arg(value_parser = ["on", "off"])]
@@ -315,7 +318,7 @@ fn driver_command(config: Option<&Path>, action: DriverAction) -> Result<()> {
                 config::write_driver_autostart(&path, enabled)?;
             }
             if let Some(sock) = running_socket()? {
-                exchange(&sock, Request::Reload)?;
+                exchange(&sock, Request::DriverAutostart { enabled })?;
             }
             println!("driver auto-start {}", if enabled { "on" } else { "off" });
             Ok(())
