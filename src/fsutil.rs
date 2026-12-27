@@ -349,6 +349,94 @@ fn refuse_odd_dest(dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Remove a regular file this program owns, without following a symlink.
+///
+/// The name is moved aside with `RENAME_NOREPLACE` and unlinked only when
+/// that moved inode is still the one we saw. A swap is moved back when the
+/// original name is free.
+pub fn remove_private_file(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| Error::new("path has no parent directory"))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::new("path has no file name"))?;
+    if !safe_file_name(name) {
+        return Err(Error::new("refusing to remove an unexpected file name"));
+    }
+    let dir = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| Error::new(format!("{}: {err}", parent.display())))?;
+    let listed = match rustix::fs::statat(&dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(err) => return Err(Error::new(format!("{name}: {err}"))),
+    };
+    let kind = file_type(&listed);
+    if kind.is_symlink() || !kind.is_file() || listed.st_uid != current_uid() {
+        return Err(Error::new(format!(
+            "refusing to remove {name}: it is not a private regular file"
+        )));
+    }
+    let hold = discard_name();
+    match rustix::fs::renameat_with(
+        &dir,
+        name,
+        &dir,
+        hold.as_str(),
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(err) => return Err(Error::new(format!("move {name} aside: {err}"))),
+    }
+    let moved = match rustix::fs::statat(&dir, hold.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+    {
+        Ok(stat) => stat,
+        Err(err) => return Err(Error::new(format!("moved file: {err}"))),
+    };
+    let moved_kind = file_type(&moved);
+    if !moved_kind.is_file() || moved.st_dev != listed.st_dev || moved.st_ino != listed.st_ino {
+        let _ = rustix::fs::renameat_with(
+            &dir,
+            hold.as_str(),
+            &dir,
+            name,
+            rustix::fs::RenameFlags::NOREPLACE,
+        );
+        return Err(Error::new(format!(
+            "left {name} in place: it changed before it could be removed"
+        )));
+    }
+    rustix::fs::unlinkat(&dir, hold.as_str(), rustix::fs::AtFlags::empty())
+        .map_err(|err| Error::new(format!("remove {name}: {err}")))?;
+    Ok(())
+}
+
+fn safe_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 80
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | ':'))
+}
+
+fn discard_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|stamp| stamp.as_nanos())
+        .unwrap_or(0);
+    format!(".aimborder-discard-{}-{nanos}", std::process::id())
+}
+
 fn confirm_saved(dest: &Path, dev: u64, ino: u64) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(dest)?;

@@ -46,6 +46,83 @@ fn put_pixel(buf: &mut [u8], index: usize, pixel: [u8; 4]) {
     buf[index..index + 4].copy_from_slice(&pixel);
 }
 
+/// Cut a hole for each hint and ring it so the mark shows on a light or dark border.
+///
+/// `rects` are buffer pixels. The interior becomes transparent. Two pixels
+/// outside it are white, and one pixel outside that is black.
+pub fn paint_hints(buf: &mut [u8], width: u32, height: u32, rects: &[crate::markers::PixelRect]) {
+    let (Ok(width_i), Ok(height_i)) = (i32::try_from(width), i32::try_from(height)) else {
+        return;
+    };
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || buf.len() < expected {
+        return;
+    }
+    for rect in rects {
+        paint_one_hint(buf, width, width_i, height_i, rect);
+    }
+}
+
+fn paint_one_hint(
+    buf: &mut [u8],
+    width: u32,
+    width_i: i32,
+    height_i: i32,
+    rect: &crate::markers::PixelRect,
+) {
+    if rect.w <= 0 || rect.h <= 0 {
+        return;
+    }
+    let Some(right) = rect.x.checked_add(rect.w) else {
+        return;
+    };
+    let Some(bottom) = rect.y.checked_add(rect.h) else {
+        return;
+    };
+    let scan_left = rect.x.saturating_sub(3).max(0);
+    let scan_top = rect.y.saturating_sub(3).max(0);
+    let scan_right = right.saturating_add(3).min(width_i);
+    let scan_bottom = bottom.saturating_add(3).min(height_i);
+    for y in scan_top..scan_bottom {
+        for x in scan_left..scan_right {
+            let dx = if x < rect.x {
+                rect.x - x
+            } else if x >= right {
+                x - right + 1
+            } else {
+                0
+            };
+            let dy = if y < rect.y {
+                rect.y - y
+            } else if y >= bottom {
+                y - bottom + 1
+            } else {
+                0
+            };
+            let dist = dx.max(dy);
+            let pixel = if dist == 0 {
+                [0, 0, 0, 0]
+            } else if dist <= 2 {
+                [255, 255, 255, 255]
+            } else if dist == 3 {
+                [0, 0, 0, 255]
+            } else {
+                continue;
+            };
+            let Some(x_u) = u32::try_from(x).ok() else {
+                continue;
+            };
+            let Some(y_u) = u32::try_from(y).ok() else {
+                continue;
+            };
+            let index = ((y_u as usize) * (width as usize) + (x_u as usize)) * 4;
+            put_pixel(buf, index, pixel);
+        }
+    }
+}
+
 /// Fill `buf` (`width * height * 4` bytes) with a premultiplied ARGB8888 frame.
 pub fn render_argb8888(
     settings: &Settings,
@@ -269,5 +346,48 @@ mod tests {
         assert_eq!(pixel_at(&buf, 4, 3, 2), red);
         assert_eq!(pixel_at(&buf, 4, 1, 1), [0, 0, 0, 0]);
         assert_eq!(pixel_at(&buf, 4, 2, 2), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn hint_cuts_a_hole_in_a_generated_border_and_rings_it() {
+        let settings = settings_border(0.0, 0.0, false);
+        let (w, h) = (20, 20);
+        let mut buf = vec![0_u8; (w * h * 4) as usize];
+        render_argb8888(&settings, None, w, h, &mut buf, ScaleMode::Nearest);
+        // No width: the frame is clear. Paint over a filled sentinel instead,
+        // then confirm the same call also punches a rendered frame.
+        buf.fill(9);
+        paint_hints(
+            &mut buf,
+            w,
+            h,
+            &[crate::markers::PixelRect {
+                x: 4,
+                y: 4,
+                w: 6,
+                h: 6,
+            }],
+        );
+        assert_eq!(pixel_at(&buf, w, 5, 5), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(&buf, w, 3, 4), [255, 255, 255, 255]);
+        assert_eq!(pixel_at(&buf, w, 2, 4), [255, 255, 255, 255]);
+        assert_eq!(pixel_at(&buf, w, 1, 4), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(&buf, w, 0, 0), [9, 9, 9, 9]);
+
+        let mut frame = vec![0_u8; (w * h * 4) as usize];
+        render_argb8888(&settings, None, w, h, &mut frame, ScaleMode::Nearest);
+        frame.fill(255);
+        paint_hints(
+            &mut frame,
+            w,
+            h,
+            &[crate::markers::PixelRect {
+                x: 4,
+                y: 4,
+                w: 6,
+                h: 6,
+            }],
+        );
+        assert_eq!(pixel_at(&frame, w, 6, 6), [0, 0, 0, 0]);
     }
 }

@@ -6,11 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aimborder::config::{DriverSettings, MonitorTarget};
+use aimborder::desktop::{self, HyprIo};
 use aimborder::driver::{self, Poll, StartOutcome, Supervisor};
 use aimborder::error::{Error, Result};
 use aimborder::image::{self, RgbaImage, ScaleMode};
 use aimborder::ipc::{self, BoundSocket, Request, Response};
 use aimborder::limits::{MAX_PNG_DECODED_BYTES, MAX_PNG_DIM};
+use aimborder::markers::{self, PixelRect};
+use aimborder::overlay::BorderWatch;
+use aimborder::paths;
 use aimborder::render;
 use aimborder::session::{Effect, Outcome, Session};
 use aimborder::watcher::{self, WatchControl, WatchMsg};
@@ -46,6 +50,11 @@ struct Border {
     scale: i32,
     buf_w: u32,
     buf_h: u32,
+    /// Global logical origin of this output. Hints are stored in buffer pixels.
+    origin_x: i32,
+    origin_y: i32,
+    name: Option<String>,
+    hints: Vec<PixelRect>,
     buffer: Option<Buffer>,
     configured: bool,
     sized_by_configure: bool,
@@ -75,6 +84,17 @@ struct App {
     has_process_rules: Arc<AtomicBool>,
     supervisor: Arc<Supervisor>,
     calib_token: Option<RegistrationToken>,
+    /// Present only in a Hyprland session. Other desktops leave this empty.
+    hypr_socket: Option<std::path::PathBuf>,
+    state_dir: Option<std::path::PathBuf>,
+    runtime_dir: Option<std::path::PathBuf>,
+    watch: Option<BorderWatch>,
+    border_shown: Arc<AtomicBool>,
+    extras_mapped: bool,
+    hint_token: Option<RegistrationToken>,
+    retry_token: Option<RegistrationToken>,
+    cursor_warned: bool,
+    state_warned: bool,
 }
 
 enum DaemonMsg {
@@ -111,6 +131,22 @@ pub fn run(session: Session, bound: BoundSocket) -> Result<()> {
     let auto_enabled = Arc::new(AtomicBool::new(session.auto_enabled()));
     let poll_ms = Arc::new(AtomicU64::new(session.poll_interval_ms()));
     let has_process_rules = Arc::new(AtomicBool::new(session.has_process_rules()));
+    let border_shown = Arc::new(AtomicBool::new(false));
+    // Restore a crash record before anything can show the border. This is a
+    // no-op when there is no record, and it does not run outside Hyprland.
+    let hypr = desktop::session();
+    let state_dir = paths::state_dir().ok();
+    if let (Some(link), Some(state)) = (hypr.as_ref(), state_dir.as_ref()) {
+        let mut io = HyprIo::new(&link.socket);
+        if let Err(err) = aimborder::resize_guard::recover(Some(&link.instance), &mut io, state) {
+            warn!("could not restore edge resize: {err}");
+        }
+    }
+    let watch = hypr
+        .as_ref()
+        .map(|link| BorderWatch::new(link.instance.clone()));
+    let hypr_socket = hypr.map(|link| link.socket);
+    let runtime_dir = paths::runtime_dir().ok();
 
     let mut event_loop: EventLoop<App> =
         EventLoop::try_new().map_err(|err| Error::new(format!("event loop: {err}")))?;
@@ -140,6 +176,16 @@ pub fn run(session: Session, bound: BoundSocket) -> Result<()> {
         has_process_rules: Arc::clone(&has_process_rules),
         supervisor: Arc::new(Supervisor::new()),
         calib_token: None,
+        hypr_socket,
+        state_dir,
+        runtime_dir,
+        watch,
+        border_shown: Arc::clone(&border_shown),
+        extras_mapped: false,
+        hint_token: None,
+        retry_token: None,
+        cursor_warned: false,
+        state_warned: false,
     };
 
     let (ipc_tx, ipc_rx) = calloop::channel::channel::<DaemonMsg>();
@@ -158,6 +204,7 @@ pub fn run(session: Session, bound: BoundSocket) -> Result<()> {
             info!("received a termination signal");
             app.quit = true;
             app.unmap_all();
+            app.force_border_hidden();
         })
         .map_err(|err| Error::new(format!("signal source: {err}")))?;
 
@@ -178,6 +225,7 @@ pub fn run(session: Session, bound: BoundSocket) -> Result<()> {
             auto_enabled: Arc::clone(&app.auto_enabled),
             poll_ms: Arc::clone(&app.poll_ms),
             has_process_rules: Arc::clone(&app.has_process_rules),
+            border_shown: Arc::clone(&border_shown),
         },
         watch_tx,
     );
@@ -189,6 +237,7 @@ pub fn run(session: Session, bound: BoundSocket) -> Result<()> {
             .map_err(|err| Error::new(format!("event loop: {err}")))?;
     }
     app.unmap_all();
+    app.force_border_hidden();
     let _ = app.conn.flush();
     shutdown.store(true, Ordering::SeqCst);
     app.restore_driver_after_shutdown();
@@ -261,6 +310,8 @@ fn on_watch(event: calloop::channel::Event<WatchMsg>, _meta: &mut (), app: &mut 
                 app.kick_driver();
             }
         }
+        WatchMsg::WindowsChanged => app.consider_fullscreen(),
+        WatchMsg::ConfigReloaded => app.on_hypr_reloaded(),
     }
 }
 
@@ -540,6 +591,247 @@ impl App {
                 self.quit = true;
             }
         }
+        self.note_visibility();
+    }
+
+    fn note_visibility(&mut self) {
+        let shown = self.session.should_map();
+        if shown == self.extras_mapped {
+            return;
+        }
+        if self.watch.is_none() {
+            self.extras_mapped = shown;
+            self.border_shown.store(shown, Ordering::SeqCst);
+            return;
+        }
+        if shown && self.state_dir.is_none() && !self.state_warned {
+            self.state_warned = true;
+            warn!("edge resize left unchanged: the state directory is unavailable");
+        }
+        let changed = self.sync_watch(shown);
+        let mapped = self.watch.as_ref().is_some_and(|watch| watch.is_mapped());
+        if mapped != self.extras_mapped {
+            self.extras_mapped = mapped;
+            self.border_shown.store(mapped, Ordering::SeqCst);
+            if mapped {
+                self.arm_hint();
+                self.arm_retry();
+                self.consider_fullscreen();
+            } else {
+                self.disarm_hint();
+                self.disarm_retry();
+            }
+        }
+        if let Err(err) = changed {
+            warn!("edge resize: {err}");
+        }
+    }
+
+    fn sync_watch(&mut self, shown: bool) -> Result<bool> {
+        let socket = self.hypr_socket.clone();
+        let state = self.state_dir.clone();
+        let Some(watch) = self.watch.as_mut() else {
+            return Ok(false);
+        };
+        let Some(socket) = socket else {
+            return watch.sync(shown, &mut NoIo, state.as_deref());
+        };
+        let mut io = HyprIo::new(&socket);
+        watch.sync(shown, &mut io, state.as_deref())
+    }
+
+    fn force_border_hidden(&mut self) {
+        self.disarm_hint();
+        self.disarm_retry();
+        self.extras_mapped = false;
+        self.border_shown.store(false, Ordering::SeqCst);
+        let socket = self.hypr_socket.clone();
+        let state = self.state_dir.clone();
+        let Some(watch) = self.watch.as_mut() else {
+            return;
+        };
+        let result = if let Some(socket) = socket.as_ref() {
+            let mut io = HyprIo::new(socket);
+            watch.force_hidden(&mut io, state.as_deref())
+        } else {
+            watch.force_hidden(&mut NoIo, state.as_deref())
+        };
+        if let Err(err) = result {
+            warn!("edge resize restore: {err}");
+        }
+    }
+
+    fn on_hypr_reloaded(&mut self) {
+        if !self.extras_mapped {
+            return;
+        }
+        let socket = self.hypr_socket.clone();
+        let state = self.state_dir.clone();
+        let (Some(socket), Some(state)) = (socket, state) else {
+            return;
+        };
+        let Some(watch) = self.watch.as_mut() else {
+            return;
+        };
+        let mut io = HyprIo::new(&socket);
+        if let Err(err) = watch.on_reloaded(&mut io, &state) {
+            warn!("edge resize reload: {err}");
+        }
+    }
+
+    fn consider_fullscreen(&mut self) {
+        if !self.session.should_map() {
+            return;
+        }
+        let Some(socket) = self.hypr_socket.clone() else {
+            return;
+        };
+        let names = self.border_names();
+        if names.is_empty() {
+            return;
+        }
+        let rules = self.session.auto_rules().to_vec();
+        let (windows, monitors) = match desktop::clients_and_monitors(&socket) {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!("game windows: {err}");
+                return;
+            }
+        };
+        let Some(watch) = self.watch.as_mut() else {
+            return;
+        };
+        let Some(address) = watch.consider(&windows, &monitors, &rules, &names) else {
+            return;
+        };
+        match desktop::fullscreen_set(&socket, &address) {
+            Ok(()) => watch.note_set(&address),
+            Err(err) => warn!("fullscreen: {err}"),
+        }
+    }
+
+    fn border_names(&mut self) -> Vec<String> {
+        let count = self.borders.len();
+        for index in 0..count {
+            self.refresh_placement(index);
+        }
+        self.borders
+            .iter()
+            .filter_map(|border| border.name.clone())
+            .collect()
+    }
+
+    fn refresh_placement(&mut self, index: usize) {
+        let Some(border) = self.borders.get(index) else {
+            return;
+        };
+        let output = border.output.clone();
+        let Some(info) = self.output_state.info(&output) else {
+            return;
+        };
+        let (origin_x, origin_y) = info.logical_position.unwrap_or(info.location);
+        let name = info.name.clone();
+        if let Some(border) = self.borders.get_mut(index) {
+            border.origin_x = origin_x;
+            border.origin_y = origin_y;
+            border.name = name;
+        }
+    }
+
+    fn arm_hint(&mut self) {
+        self.disarm_hint();
+        let timer = Timer::from_duration(Duration::from_millis(50));
+        match self.loop_handle.insert_source(timer, |_deadline, _, app| {
+            if !app.session.should_map() {
+                return TimeoutAction::Drop;
+            }
+            app.poll_hint();
+            TimeoutAction::ToDuration(Duration::from_millis(200))
+        }) {
+            Ok(token) => self.hint_token = Some(token),
+            Err(err) => error!("hint timer: {err}"),
+        }
+    }
+
+    fn disarm_hint(&mut self) {
+        if let Some(token) = self.hint_token.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    fn arm_retry(&mut self) {
+        self.disarm_retry();
+        let timer = Timer::from_duration(Duration::from_millis(400));
+        match self.loop_handle.insert_source(timer, |_deadline, _, app| {
+            if !app.session.should_map() {
+                return TimeoutAction::Drop;
+            }
+            let again = app.watch.as_mut().is_some_and(|watch| watch.take_retry());
+            if !again {
+                return TimeoutAction::Drop;
+            }
+            app.consider_fullscreen();
+            TimeoutAction::ToDuration(Duration::from_millis(400))
+        }) {
+            Ok(token) => self.retry_token = Some(token),
+            Err(err) => error!("fullscreen retry: {err}"),
+        }
+    }
+
+    fn disarm_retry(&mut self) {
+        if let Some(token) = self.retry_token.take() {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    fn poll_hint(&mut self) {
+        if !self.session.should_map() {
+            return;
+        }
+        let Some(runtime) = self.runtime_dir.clone() else {
+            return;
+        };
+        let loaded = markers::load(&runtime);
+        let cursor = if loaded.is_empty() {
+            None
+        } else if let Some(socket) = self.hypr_socket.clone() {
+            match desktop::cursor_pos(&socket) {
+                Ok(pos) => Some(pos),
+                Err(_) => {
+                    if !self.cursor_warned {
+                        self.cursor_warned = true;
+                        log::debug!("panel hint skipped: cursor position is unavailable");
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let count = self.borders.len();
+        for index in 0..count {
+            self.refresh_placement(index);
+            let Some(border) = self.borders.get(index) else {
+                continue;
+            };
+            if border.buf_w == 0 || border.buf_h == 0 {
+                continue;
+            }
+            let rects = markers::hint_rects(
+                &loaded,
+                cursor,
+                border.origin_x,
+                border.origin_y,
+                border.scale,
+                border.buf_w,
+                border.buf_h,
+            );
+            if rects == border.hints {
+                continue;
+            }
+            self.borders[index].hints = rects;
+            self.draw_border_at(index);
+        }
     }
 
     fn sync_watch_flags(&self) {
@@ -725,12 +1017,16 @@ impl App {
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_size(0, 0);
         layer.commit();
-        let (logical_w, logical_h, scale) = self
-            .output_state
-            .info(&output)
+        let info = self.output_state.info(&output);
+        let (logical_w, logical_h, scale) =
+            info.as_ref().map(metrics_from_info).unwrap_or((0, 0, 1));
+        let (origin_x, origin_y, name) = info
             .as_ref()
-            .map(metrics_from_info)
-            .unwrap_or((0, 0, 1));
+            .map(|info| {
+                let (x, y) = info.logical_position.unwrap_or(info.location);
+                (x, y, info.name.clone())
+            })
+            .unwrap_or((0, 0, None));
         self.borders.push(Border {
             output_id,
             output,
@@ -740,6 +1036,10 @@ impl App {
             scale,
             buf_w: 0,
             buf_h: 0,
+            origin_x,
+            origin_y,
+            name,
+            hints: Vec::new(),
             buffer: None,
             configured: false,
             sized_by_configure: false,
@@ -780,6 +1080,7 @@ impl App {
             warn!("skipping a border that would decode past the memory cap");
             return;
         }
+        let hints = border.hints.clone();
         let mut frame = vec![0_u8; len];
         render::render_argb8888(
             self.session.settings(),
@@ -789,6 +1090,7 @@ impl App {
             &mut frame,
             ScaleMode::Bilinear,
         );
+        render::paint_hints(&mut frame, buf_w, buf_h, &hints);
         if let Err(err) = self.present(index, buf_w, buf_h, scale, &frame) {
             error!("draw: {err}");
         }
@@ -888,6 +1190,20 @@ impl App {
     }
 }
 
+/// Resize IO used only when the Hyprland socket is gone. It refuses every
+/// read and write, so a missing socket cannot change the setting.
+struct NoIo;
+
+impl aimborder::resize_guard::ResizeIo for NoIo {
+    fn read_resize_on_border(&mut self) -> Result<bool> {
+        Err(Error::new("hyprland socket is not available"))
+    }
+
+    fn set_resize_on_border(&mut self, _enabled: bool) -> Result<()> {
+        Err(Error::new("hyprland socket is not available"))
+    }
+}
+
 fn metrics_from_info(info: &OutputInfo) -> (u32, u32, i32) {
     let scale = info.scale_factor.max(1);
     if let Some((width, height)) = info.logical_size {
@@ -930,6 +1246,7 @@ impl CompositorHandler for App {
         {
             self.borders[index].scale = new_factor.max(1);
             self.borders[index].buf_w = 0;
+            self.borders[index].hints.clear();
             self.draw_border_at(index);
         }
     }

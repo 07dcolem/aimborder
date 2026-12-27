@@ -21,6 +21,10 @@ use crate::session::Observation;
 pub enum WatchMsg {
     Focused(Option<String>),
     Snapshot(Result<Observation, String>),
+    /// A window opened, closed, changed title, or took focus.
+    WindowsChanged,
+    /// Hyprland reloaded its config and dropped runtime keyword changes.
+    ConfigReloaded,
 }
 
 pub struct WatchControl {
@@ -28,6 +32,8 @@ pub struct WatchControl {
     pub auto_enabled: Arc<AtomicBool>,
     pub poll_ms: Arc<AtomicU64>,
     pub has_process_rules: Arc<AtomicBool>,
+    /// The border is on screen. Window events are forwarded even when auto is off.
+    pub border_shown: Arc<AtomicBool>,
 }
 
 pub fn spawn(control: WatchControl, tx: Sender<WatchMsg>) -> JoinHandle<()> {
@@ -109,10 +115,19 @@ fn handle_event(
         HyprEvent::FocusedMonitor { name } => {
             let _ = tx.send(WatchMsg::Focused(Some(name)));
         }
-        HyprEvent::OpenWindow { .. } | HyprEvent::CloseWindow { .. } | HyprEvent::Title { .. } => {
+        HyprEvent::OpenWindow { .. }
+        | HyprEvent::CloseWindow { .. }
+        | HyprEvent::Title { .. }
+        | HyprEvent::ActiveWindow => {
             if control.auto_enabled.load(Ordering::SeqCst) {
                 send_snapshot(control, tx, Some(command));
             }
+            if control.border_shown.load(Ordering::SeqCst) {
+                let _ = tx.send(WatchMsg::WindowsChanged);
+            }
+        }
+        HyprEvent::ConfigReloaded => {
+            let _ = tx.send(WatchMsg::ConfigReloaded);
         }
     }
 }

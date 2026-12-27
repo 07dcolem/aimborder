@@ -158,6 +158,11 @@ impl Session {
             .any(|rule| rule.process.is_some())
     }
 
+    /// Rules identify a game window even when auto-show itself is off.
+    pub fn auto_rules(&self) -> &[AutoRule] {
+        &self.config.auto.rules
+    }
+
     pub fn status_report(&self, running: bool) -> StatusReport {
         StatusReport {
             running,

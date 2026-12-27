@@ -8,12 +8,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use aimborder::config;
+use aimborder::desktop::{self, HyprIo};
 use aimborder::driver::{self, StartOutcome};
 use aimborder::error::{Error, Result};
 use aimborder::ipc::{self, Request, Response, StatusReport};
 use aimborder::limits::DAEMON_WAIT_SECS;
+use aimborder::markers::{self, Marker};
 use aimborder::paths;
 use aimborder::presets;
+use aimborder::resize_guard;
 use aimborder::session::Session;
 use clap::{Parser, Subcommand};
 
@@ -98,6 +101,36 @@ enum Commands {
     Driver {
         #[command(subcommand)]
         action: DriverAction,
+    },
+    /// Write or remove one overlay marker. Does not start the daemon.
+    Marker {
+        #[command(subcommand)]
+        action: MarkerAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum MarkerAction {
+    /// Publish one icon rectangle in global logical pixels.
+    Set {
+        #[arg(long)]
+        monitor: String,
+        #[arg(long)]
+        x: i32,
+        #[arg(long)]
+        y: i32,
+        #[arg(long)]
+        width: i32,
+        #[arg(long)]
+        height: i32,
+        /// Process that owns the marker. A dead pid is ignored.
+        #[arg(long)]
+        pid: u32,
+    },
+    /// Remove the marker for one monitor.
+    Clear {
+        #[arg(long)]
+        monitor: String,
     },
 }
 
@@ -221,6 +254,7 @@ pub fn run() -> Result<()> {
         Commands::Quit => quit(),
         Commands::Config { action } => config_command(config.as_deref(), action),
         Commands::Driver { action } => driver_command(config.as_deref(), action),
+        Commands::Marker { action } => marker_command(action),
     }
 }
 
@@ -241,10 +275,54 @@ fn config_command(config: Option<&Path>, action: ConfigAction) -> Result<()> {
 
 fn hide() -> Result<()> {
     let Some(sock) = running_socket()? else {
+        restore_resize_if_recorded();
         println!("border hidden (aimborder is not running)");
         return Ok(());
     };
     exchange(&sock, Request::Hide).map(|_| ())
+}
+
+/// Crash recovery when the daemon is not running. Does nothing unless a
+/// resize record is already on disk, and does not start the daemon.
+fn restore_resize_if_recorded() {
+    let Ok(state) = paths::state_dir() else {
+        return;
+    };
+    if !resize_guard::record_present(&state) {
+        return;
+    }
+    let Some(link) = desktop::session() else {
+        return;
+    };
+    let mut io = HyprIo::new(&link.socket);
+    if let Err(err) = resize_guard::recover(Some(&link.instance), &mut io, &state) {
+        log::warn!("could not restore edge resize: {err}");
+    }
+}
+
+fn marker_command(action: MarkerAction) -> Result<()> {
+    let runtime = paths::runtime_dir()?;
+    match action {
+        MarkerAction::Set {
+            monitor,
+            x,
+            y,
+            width,
+            height,
+            pid,
+        } => {
+            let marker = Marker {
+                monitor,
+                x,
+                y,
+                w: width,
+                h: height,
+                pid,
+            };
+            markers::publish(&runtime, &marker)
+        }
+        MarkerAction::Clear { monitor } => markers::clear(&runtime, &monitor),
+    }
 }
 
 fn quit() -> Result<()> {
