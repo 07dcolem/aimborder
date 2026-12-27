@@ -68,6 +68,10 @@ pub enum Request {
     DriverAutostart {
         enabled: bool,
     },
+    /// Set player 1 recoil, and restart a normal driver so it takes effect.
+    DriverRecoil {
+        enabled: bool,
+    },
 }
 
 impl Request {

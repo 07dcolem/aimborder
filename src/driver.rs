@@ -11,10 +11,14 @@
 //! terminal so a later Wine open cannot hang it up. The process is not tied to
 //! the daemon: after a daemon restart it is found again by argv, cwd, uid, and
 //! start time.
+//!
+//! Player 1 recoil is the `EnableRecoil` value in `LightgunMono.exe.config`.
+//! Changing it rewrites that one digit and, when the normal driver is running,
+//! restarts it through the same session launch.
 
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
@@ -23,10 +27,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use log::warn;
-use rustix::fs::{FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::process::{Pid, PidfdFlags, Signal};
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +60,8 @@ const DRIVER_LOG_MAX: u64 = 2 * 1024 * 1024;
 const MAX_TTYS: usize = 256;
 const SYSFS_WALK: usize = 8;
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
+const CONFIG_NAME: &str = "LightgunMono.exe.config";
+const MAX_DRIVER_CONFIG: u64 = 1024 * 1024;
 
 const PC_STANDARD: &[&str] = &["PCversion", "Standard", "Lightgun"];
 const PC_UBUNTU: &[&str] = &[
@@ -105,6 +111,9 @@ pub struct DriverStatus {
     pub state: String,
     pub autostart: bool,
     pub message: String,
+    /// Player 1 `EnableRecoil`. `null` when the driver config cannot be read.
+    #[serde(default)]
+    pub recoil: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -158,7 +167,7 @@ pub enum Poll {
     Ended { restart: bool },
 }
 
-/// Cross-process lock for driver start, stop, and calibration.
+/// Cross-process lock for driver start, stop, calibration, and recoil edits.
 ///
 /// The file is created mode `0600` and never chmod'd. An existing inode is
 /// used only after lstat, open, and fstat agree.
@@ -199,7 +208,7 @@ pub fn query(settings: &DriverSettings) -> DriverStatus {
 
 pub fn query_live(settings: &DriverSettings, calibrating: bool, last_error: &str) -> DriverStatus {
     let Ok(home) = home_dir() else {
-        return status("unavailable", settings.autostart, "HOME is not set");
+        return status("unavailable", settings.autostart, "HOME is not set", None);
     };
     query_at(
         settings,
@@ -220,43 +229,52 @@ pub fn query_at(
     last_error: &str,
 ) -> DriverStatus {
     let autostart = settings.autostart;
+    let resolved = locate(settings, home, arch);
+    let recoil = resolved.as_ref().ok().and_then(read_recoil_optional);
     if calibrating {
         let message = if last_error.is_empty() {
             "Calibration is running. Hold the lightgun's D-pad left, then move the cursor to the bottom right."
         } else {
             last_error
         };
-        return status("calibrating", autostart, message);
+        return status("calibrating", autostart, message, recoil);
     }
-    let resolved = match locate(settings, home, arch) {
+    let resolved = match resolved {
         Ok(resolved) => resolved,
-        Err(err) => return status("unavailable", autostart, &public_locate_message(&err)),
+        Err(err) => return status("unavailable", autostart, &public_locate_message(&err), None),
     };
     match matches_under(proc_root, &resolved, fsutil::current_uid()) {
-        Ok(found) => describe_found(&found, autostart, last_error),
+        Ok(found) => describe_found(&found, autostart, last_error, recoil),
         Err(err) => status(
             "unavailable",
             autostart,
             &format!("could not check the lightgun driver: {err}"),
+            recoil,
         ),
     }
 }
 
-fn describe_found(found: &[ProcIdentity], autostart: bool, last_error: &str) -> DriverStatus {
+fn describe_found(
+    found: &[ProcIdentity],
+    autostart: bool,
+    last_error: &str,
+    recoil: Option<bool>,
+) -> DriverStatus {
     if found.iter().any(|item| item.mode == DriverMode::Calibrate) {
         return status(
             "calibrating",
             autostart,
             "Calibration is running. Hold the lightgun's D-pad left, then move the cursor to the bottom right.",
+            recoil,
         );
     }
     if found.iter().any(|item| item.mode == DriverMode::Normal) {
-        return status("running", autostart, "");
+        return status("running", autostart, "", recoil);
     }
     if let Err(err) = mono_ready() {
-        return status("unavailable", autostart, &err.to_string());
+        return status("unavailable", autostart, &err.to_string(), recoil);
     }
-    status("stopped", autostart, last_error)
+    status("stopped", autostart, last_error, recoil)
 }
 
 fn public_locate_message(err: &Error) -> String {
@@ -268,11 +286,12 @@ fn public_locate_message(err: &Error) -> String {
     }
 }
 
-fn status(state: &str, autostart: bool, message: &str) -> DriverStatus {
+fn status(state: &str, autostart: bool, message: &str, recoil: Option<bool>) -> DriverStatus {
     DriverStatus {
         state: state.to_string(),
         autostart,
         message: plain(message),
+        recoil,
     }
 }
 
@@ -1618,6 +1637,562 @@ pub fn stop_driver_at(
     Ok("driver stopped".to_string())
 }
 
+/// Result of a player 1 recoil edit.
+#[derive(Debug)]
+pub struct RecoilUpdate {
+    pub enabled: bool,
+    pub restarted: bool,
+    pub child: Option<Child>,
+}
+
+pub fn recoil_message(enabled: bool, restarted: bool) -> String {
+    let state = if enabled { "on" } else { "off" };
+    if restarted {
+        format!("{state}\ndriver restarted")
+    } else {
+        state.to_string()
+    }
+}
+
+/// Read player 1 `EnableRecoil`. Errors when the driver or config is unusable.
+pub fn read_recoil(settings: &DriverSettings) -> Result<bool> {
+    let home = home_dir()?;
+    let resolved = locate(settings, &home, host_arch())?;
+    read_recoil_required(&resolved)
+}
+
+/// Set player 1 `EnableRecoil` to `1` or `0`.
+///
+/// The caller does not hold the driver lock; this function takes it. A normal
+/// driver that is already running is stopped and started again. A stopped
+/// driver stays stopped. Calibration is left untouched.
+pub fn set_recoil(
+    settings: &DriverSettings,
+    enabled: bool,
+    busy: &dyn Fn() -> bool,
+) -> Result<RecoilUpdate> {
+    let home = home_dir()?;
+    let runtime = crate::paths::runtime_dir()?;
+    set_recoil_at(
+        settings,
+        &home,
+        host_arch(),
+        Path::new(PROC_ROOT),
+        &runtime,
+        enabled,
+        busy,
+    )
+}
+
+pub fn set_recoil_at(
+    settings: &DriverSettings,
+    home: &Path,
+    arch: HostArch,
+    proc_root: &Path,
+    runtime: &Path,
+    enabled: bool,
+    busy: &dyn Fn() -> bool,
+) -> Result<RecoilUpdate> {
+    let _lock = acquire_lock_in(runtime)?;
+    if busy() {
+        return Err(Error::new("calibration is in progress"));
+    }
+    let resolved = locate(settings, home, arch)?;
+    let found = matches_under(proc_root, &resolved, fsutil::current_uid())?;
+    if found.iter().any(|item| item.mode == DriverMode::Calibrate) {
+        return Err(Error::new("calibration is in progress"));
+    }
+    let running: Vec<_> = found
+        .into_iter()
+        .filter(|item| item.mode == DriverMode::Normal)
+        .collect();
+    write_recoil(&resolved, enabled)?;
+    if running.is_empty() {
+        return Ok(RecoilUpdate {
+            enabled,
+            restarted: false,
+            child: None,
+        });
+    }
+    stop_list(proc_root, &running)?;
+    if busy() {
+        return Err(Error::new(
+            "recoil was updated, but calibration is in progress",
+        ));
+    }
+    let again = matches_under(proc_root, &resolved, fsutil::current_uid())?;
+    if again.iter().any(|item| item.mode == DriverMode::Calibrate) {
+        return Err(Error::new(
+            "recoil was updated, but calibration is in progress",
+        ));
+    }
+    if again.iter().any(|item| item.mode == DriverMode::Normal) {
+        return Err(Error::new(
+            "recoil was updated, but the lightgun driver is still running",
+        ));
+    }
+    let spawned = spawn_driver(&resolved, DriverMode::Normal).map_err(|err| {
+        Error::new(format!(
+            "recoil was updated, but the driver did not restart: {err}"
+        ))
+    })?;
+    Ok(RecoilUpdate {
+        enabled,
+        restarted: true,
+        child: Some(spawned.child),
+    })
+}
+
+fn read_recoil_optional(resolved: &ResolvedDriver) -> Option<bool> {
+    read_recoil_required(resolved).ok()
+}
+
+fn read_recoil_required(resolved: &ResolvedDriver) -> Result<bool> {
+    let config = open_config(resolved)?;
+    recoil_bool(&config.bytes)
+}
+
+/// Caller holds the driver lock.
+fn write_recoil(resolved: &ResolvedDriver, enabled: bool) -> Result<()> {
+    let dir = open_driver_dir(resolved)?;
+    let current = read_config_at(&dir)?;
+    let next = rewrite_recoil(&current.bytes, enabled)?;
+    if next == current.bytes {
+        return Ok(());
+    }
+    publish_config(&dir, &current, &next)
+}
+
+struct ConfigFile {
+    bytes: Vec<u8>,
+    dev: u64,
+    ino: u64,
+    mode: u32,
+}
+
+fn open_config(resolved: &ResolvedDriver) -> Result<ConfigFile> {
+    let dir = open_driver_dir(resolved)?;
+    read_config_at(&dir)
+}
+
+fn open_driver_dir(resolved: &ResolvedDriver) -> Result<OwnedFd> {
+    let fd = rustix::fs::open(
+        &resolved.dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| Error::new(format!("{}: {err}", resolved.dir.display())))?;
+    let stat = fsutil::fstat_fd(&fd)?;
+    if !FileType::from_raw_mode(stat.st_mode).is_dir()
+        || stat.st_dev != resolved.dir_dev
+        || stat.st_ino != resolved.dir_ino
+    {
+        return Err(Error::new(format!(
+            "{} is not the resolved driver folder",
+            resolved.dir.display()
+        )));
+    }
+    Ok(fd)
+}
+
+fn read_config_at(dir: &OwnedFd) -> Result<ConfigFile> {
+    match rustix::fs::statat(dir, CONFIG_NAME, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => {
+            let kind = FileType::from_raw_mode(stat.st_mode);
+            if kind.is_symlink() {
+                return Err(Error::new(format!("{CONFIG_NAME} is a symlink")));
+            }
+            if !kind.is_file() {
+                return Err(Error::new(format!("{CONFIG_NAME} is not a regular file")));
+            }
+            if stat.st_size < 0 || stat.st_size as u64 > MAX_DRIVER_CONFIG {
+                return Err(Error::new(format!(
+                    "{CONFIG_NAME} is {} bytes; the limit is {MAX_DRIVER_CONFIG}",
+                    stat.st_size.max(0)
+                )));
+            }
+        }
+        Err(rustix::io::Errno::NOENT) => {
+            return Err(Error::new(format!(
+                "{CONFIG_NAME} was not found in the driver folder"
+            )));
+        }
+        Err(err) => return Err(Error::new(format!("{CONFIG_NAME}: {err}"))),
+    }
+    let fd = rustix::fs::openat(
+        dir,
+        CONFIG_NAME,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(config_open_error)?;
+    let stat = fsutil::fstat_fd(&fd)?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file() {
+        return Err(Error::new(format!("{CONFIG_NAME} is not a regular file")));
+    }
+    if stat.st_size < 0 || stat.st_size as u64 > MAX_DRIVER_CONFIG {
+        return Err(Error::new(format!(
+            "{CONFIG_NAME} exceeds the {MAX_DRIVER_CONFIG} byte read limit"
+        )));
+    }
+    let mut file = File::from(fd);
+    let bytes = read_capped(&mut file, MAX_DRIVER_CONFIG)?;
+    Ok(ConfigFile {
+        bytes,
+        dev: stat.st_dev,
+        ino: stat.st_ino,
+        mode: fsutil::mode_bits(stat.st_mode),
+    })
+}
+
+fn config_open_error(err: rustix::io::Errno) -> Error {
+    if err == rustix::io::Errno::LOOP {
+        Error::new(format!("{CONFIG_NAME} is a symlink"))
+    } else if err == rustix::io::Errno::NOENT {
+        Error::new(format!("{CONFIG_NAME} was not found in the driver folder"))
+    } else {
+        Error::new(format!("{CONFIG_NAME}: {err}"))
+    }
+}
+
+fn read_capped(file: &mut File, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > limit {
+            return Err(Error::new(format!(
+                "{CONFIG_NAME} exceeds the {max_bytes} byte read limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+struct Staged<'a> {
+    dir: &'a OwnedFd,
+    name: String,
+    dev: u64,
+    ino: u64,
+    armed: bool,
+}
+
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = unlink_if_same(self.dir, &self.name, self.dev, self.ino);
+        }
+    }
+}
+
+/// Publish `next` by renaming a temp file onto `LightgunMono.exe.config`.
+///
+/// `renameat` keeps the name present. The destination is checked again
+/// immediately before that rename and is never a symlink. Only the new temp
+/// inode is `fchmod`'d, to the mode the config already had.
+fn publish_config(dir: &OwnedFd, current: &ConfigFile, next: &[u8]) -> Result<()> {
+    let name = recoil_temp_name();
+    let fd = fsutil::with_private_umask(|| {
+        rustix::fs::openat(
+            dir,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+    })
+    .map_err(|err| Error::new(format!("temp file: {err}")))?;
+    let stat = match fsutil::fstat_fd(&fd) {
+        Ok(stat) => stat,
+        Err(err) => {
+            drop(fd);
+            let _ = rustix::fs::unlinkat(dir, name.as_str(), AtFlags::empty());
+            return Err(err);
+        }
+    };
+    let mut staged = Staged {
+        dir,
+        name,
+        dev: stat.st_dev,
+        ino: stat.st_ino,
+        armed: true,
+    };
+    if !FileType::from_raw_mode(stat.st_mode).is_file()
+        || stat.st_nlink != 1
+        || fsutil::mode_bits(stat.st_mode) != 0o600
+    {
+        return Err(Error::new(
+            "refusing to write a recoil temp that is not a private regular file",
+        ));
+    }
+    let mode = if current.mode == 0 {
+        0o600
+    } else {
+        current.mode
+    };
+    if mode != 0o600 {
+        rustix::fs::fchmod(&fd, Mode::from_bits_truncate(mode))
+            .map_err(|err| Error::new(format!("temp file: {err}")))?;
+        let again = fsutil::fstat_fd(&fd)?;
+        if fsutil::mode_bits(again.st_mode) != mode {
+            return Err(Error::new(
+                "recoil temp file did not keep the config file mode",
+            ));
+        }
+    }
+    {
+        let mut file = File::from(fd);
+        file.write_all(next)?;
+        file.sync_all()?;
+    }
+    let again = read_config_at(dir)?;
+    if again.bytes != current.bytes || again.dev != current.dev || again.ino != current.ino {
+        return Err(Error::new(
+            "LightgunMono.exe.config changed while updating recoil; left it unchanged",
+        ));
+    }
+    let listed = rustix::fs::statat(dir, CONFIG_NAME, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|err| Error::new(format!("{CONFIG_NAME}: {err}")))?;
+    if !FileType::from_raw_mode(listed.st_mode).is_file()
+        || listed.st_dev != current.dev
+        || listed.st_ino != current.ino
+    {
+        return Err(Error::new(
+            "LightgunMono.exe.config changed while updating recoil; left it unchanged",
+        ));
+    }
+    rustix::fs::renameat(dir, staged.name.as_str(), dir, CONFIG_NAME)
+        .map_err(|err| Error::new(format!("{CONFIG_NAME}: {err}")))?;
+    staged.armed = false;
+    let saved = read_config_at(dir)?;
+    if saved.bytes != next
+        || saved.dev != staged.dev
+        || saved.ino != staged.ino
+        || saved.mode != mode
+    {
+        return Err(Error::new(format!("{CONFIG_NAME} was not saved")));
+    }
+    Ok(())
+}
+
+fn recoil_temp_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|stamp| stamp.as_nanos())
+        .unwrap_or(0);
+    format!(".aimborder-recoil-{}-{nanos}.tmp", std::process::id())
+}
+
+fn unlink_if_same(dir: &OwnedFd, name: &str, dev: u64, ino: u64) -> Result<()> {
+    let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(err) => return Err(Error::new(format!("temp file: {err}"))),
+    };
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    if kind.is_symlink() || !kind.is_file() || stat.st_dev != dev || stat.st_ino != ino {
+        return Ok(());
+    }
+    rustix::fs::unlinkat(dir, name, AtFlags::empty())
+        .map_err(|err| Error::new(format!("temp file: {err}")))
+}
+
+enum RecoilClass {
+    Digit { at: usize, enabled: bool },
+    Bad,
+    Missing,
+}
+
+fn recoil_bool(bytes: &[u8]) -> Result<bool> {
+    match classify_recoil(bytes) {
+        RecoilClass::Digit { enabled, .. } => Ok(enabled),
+        RecoilClass::Bad => Err(Error::new(
+            "EnableRecoil must be 0 or 1 in LightgunMono.exe.config",
+        )),
+        RecoilClass::Missing => Err(Error::new(
+            "EnableRecoil was not found in LightgunMono.exe.config",
+        )),
+    }
+}
+
+fn rewrite_recoil(bytes: &[u8], enabled: bool) -> Result<Vec<u8>> {
+    match classify_recoil(bytes) {
+        RecoilClass::Digit { at, .. } => {
+            let mut out = bytes.to_vec();
+            out[at] = if enabled { b'1' } else { b'0' };
+            Ok(out)
+        }
+        RecoilClass::Bad => Err(Error::new(
+            "EnableRecoil must be 0 or 1 in LightgunMono.exe.config",
+        )),
+        RecoilClass::Missing => Err(Error::new(
+            "EnableRecoil was not found in LightgunMono.exe.config",
+        )),
+    }
+}
+
+fn classify_recoil(bytes: &[u8]) -> RecoilClass {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<!--") {
+            match find_bytes(&bytes[i + 4..], b"-->") {
+                Some(rel) => i += 4 + rel + 3,
+                None => break,
+            }
+            continue;
+        }
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let next = bytes.get(i + 1).copied();
+        if matches!(next, Some(b'/') | Some(b'!') | Some(b'?')) {
+            i = skip_markup(bytes, i);
+            continue;
+        }
+        let (next_i, hit) = inspect_add(bytes, i);
+        if let Some(class) = hit {
+            return class;
+        }
+        i = if next_i > i { next_i } else { i + 1 };
+    }
+    RecoilClass::Missing
+}
+
+fn inspect_add(bytes: &[u8], start: usize) -> (usize, Option<RecoilClass>) {
+    let mut i = start + 1;
+    let Some((name, next)) = take_name(bytes, i) else {
+        return (skip_markup(bytes, start), None);
+    };
+    i = next;
+    if name != b"add" {
+        return (skip_markup(bytes, start), None);
+    }
+    let mut key_match = false;
+    let mut saw_key = false;
+    let mut digit: Option<(usize, bool)> = None;
+    let mut saw_value = false;
+    loop {
+        i = skip_space(bytes, i);
+        if i >= bytes.len() {
+            return (bytes.len(), None);
+        }
+        match bytes[i] {
+            b'>' => {
+                i += 1;
+                break;
+            }
+            b'/' => {
+                let after = skip_space(bytes, i + 1);
+                if bytes.get(after) == Some(&b'>') {
+                    i = after + 1;
+                    break;
+                }
+                return (skip_markup(bytes, start), None);
+            }
+            _ => {
+                let Some((attr, next)) = take_name(bytes, i) else {
+                    return (skip_markup(bytes, start), None);
+                };
+                i = skip_space(bytes, next);
+                if bytes.get(i) != Some(&b'=') {
+                    return (skip_markup(bytes, start), None);
+                }
+                i = skip_space(bytes, i + 1);
+                let Some(quote) = bytes
+                    .get(i)
+                    .copied()
+                    .filter(|byte| *byte == b'"' || *byte == b'\'')
+                else {
+                    return (skip_markup(bytes, start), None);
+                };
+                i += 1;
+                let value_at = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return (bytes.len(), None);
+                }
+                let value = &bytes[value_at..i];
+                i += 1;
+                if attr == b"key" && !saw_key {
+                    saw_key = true;
+                    key_match = value == b"EnableRecoil";
+                } else if attr == b"value" && !saw_value {
+                    saw_value = true;
+                    if value.len() == 1 && matches!(value[0], b'0' | b'1') {
+                        digit = Some((value_at, value[0] == b'1'));
+                    }
+                }
+            }
+        }
+    }
+    if !key_match {
+        return (i, None);
+    }
+    match digit {
+        Some((at, enabled)) => (i, Some(RecoilClass::Digit { at, enabled })),
+        None => (i, Some(RecoilClass::Bad)),
+    }
+}
+
+fn take_name(bytes: &[u8], start: usize) -> Option<(&[u8], usize)> {
+    let mut i = start;
+    while i < bytes.len() && is_name_byte(bytes[i]) {
+        i += 1;
+    }
+    (i > start).then_some((&bytes[start..i], i))
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'-' | b'.')
+}
+
+fn skip_space(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_markup(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut quote = 0_u8;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if quote != 0 {
+            if byte == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' {
+            quote = byte;
+            i += 1;
+            continue;
+        }
+        if byte == b'>' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len())
+        .position(|window| window == needle)
+}
+
 pub fn plan_calibration(settings: &DriverSettings) -> Result<Plan> {
     let home = home_dir()?;
     let runtime = crate::paths::runtime_dir()?;
@@ -1896,7 +2471,7 @@ fn kill_child(mut child: Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
 
     fn touch_exe(dir: &Path) {
@@ -2562,5 +3137,277 @@ mod tests {
         sup.lock().started = Instant::now() - Duration::from_secs(10);
         assert_eq!(sup.poll(), Poll::Ended { restart: true });
         assert!(!sup.is_busy());
+    }
+
+    struct RecoilSetup {
+        _tmp: tempfile::TempDir,
+        driver: PathBuf,
+        home: PathBuf,
+        proc_root: PathBuf,
+        runtime: PathBuf,
+    }
+
+    impl RecoilSetup {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let driver = tmp.path().join("Lightgun");
+            touch_exe(&driver);
+            let home = tmp.path().join("home");
+            fs::create_dir(&home).unwrap();
+            let proc_root = tmp.path().join("proc");
+            fs::create_dir(&proc_root).unwrap();
+            let runtime = tmp.path().join("run");
+            fs::create_dir(&runtime).unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            Self {
+                _tmp: tmp,
+                driver,
+                home,
+                proc_root,
+                runtime,
+            }
+        }
+
+        fn settings(&self) -> DriverSettings {
+            DriverSettings {
+                path: Some(self.driver.to_str().unwrap().to_string()),
+                autostart: false,
+            }
+        }
+
+        fn config_path(&self) -> PathBuf {
+            self.driver.join(CONFIG_NAME)
+        }
+
+        fn query(&self) -> DriverStatus {
+            query_at(
+                &self.settings(),
+                &self.home,
+                HostArch::X86_64,
+                &self.proc_root,
+                false,
+                "",
+            )
+        }
+
+        fn set(&self, enabled: bool) -> Result<RecoilUpdate> {
+            set_recoil_at(
+                &self.settings(),
+                &self.home,
+                HostArch::X86_64,
+                &self.proc_root,
+                &self.runtime,
+                enabled,
+                &|| false,
+            )
+        }
+    }
+
+    fn sample_config(p1: char) -> Vec<u8> {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        let text = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
+             <configuration>\r\n\
+             \t<appSettings>\r\n\
+             \t\t<!-- <add key=\"EnableRecoil\" value=\"0\" /> -->\r\n\
+             \t\t<add key=\"EnableRecoil\" value=\"{p1}\" />\r\n\
+             \t\t<add key=\"EnableRecoilP2\" value=\"0\" />\r\n\
+             \t\t<add key=\"IAgreeRecoilTermsInLicense\" value=\"1\" />\r\n\
+             \t\t<add key=\"RecoilTrigger\" value=\"1\" />\r\n\
+             \t\t<add key=\"RecoilStrength\" value=\"5\" />\r\n\
+             \t</appSettings>\r\n\
+             </configuration>\r\n"
+        );
+        bytes.extend(text.into_bytes());
+        bytes
+    }
+
+    fn digit_diffs(before: &[u8], after: &[u8]) -> Vec<(usize, u8, u8)> {
+        before
+            .iter()
+            .zip(after.iter())
+            .enumerate()
+            .filter_map(|(index, (left, right))| (left != right).then_some((index, *left, *right)))
+            .collect()
+    }
+
+    #[test]
+    fn reads_enable_recoil_as_bool_or_none() {
+        assert_eq!(
+            recoil_bool(br#"<add key="EnableRecoil" value="1" />"#).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            recoil_bool(br#"<add key="EnableRecoil" value="0" />"#).ok(),
+            Some(false)
+        );
+        assert_eq!(recoil_bool(br#"<add key="Other" value="1" />"#).ok(), None);
+        assert_eq!(
+            recoil_bool(br#"<add key="EnableRecoilP2" value="1" />"#).ok(),
+            None
+        );
+
+        let setup = RecoilSetup::new();
+        assert_eq!(setup.query().recoil, None);
+        fs::write(setup.config_path(), sample_config('1')).unwrap();
+        assert_eq!(setup.query().recoil, Some(true));
+        fs::write(setup.config_path(), sample_config('0')).unwrap();
+        assert_eq!(setup.query().recoil, Some(false));
+        fs::write(setup.config_path(), b"<add key=\"Other\" value=\"1\" />").unwrap();
+        assert_eq!(setup.query().recoil, None);
+        fs::remove_file(setup.config_path()).unwrap();
+        assert_eq!(setup.query().recoil, None);
+    }
+
+    #[test]
+    fn recoil_edit_changes_only_the_p1_digit() {
+        let setup = RecoilSetup::new();
+        let original = sample_config('0');
+        let path = setup.config_path();
+        fs::write(&path, &original).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let updated = setup.set(true).unwrap();
+        assert!(!updated.restarted);
+        assert!(updated.child.is_none());
+        let turned_on = fs::read(&path).unwrap();
+        let diffs = digit_diffs(&original, &turned_on);
+        assert_eq!(diffs.len(), 1, "{diffs:?}");
+        assert_eq!(diffs[0].1, b'0');
+        assert_eq!(diffs[0].2, b'1');
+        let text = String::from_utf8(turned_on.clone()).unwrap();
+        assert!(text.contains("<!-- <add key=\"EnableRecoil\" value=\"0\" /> -->"));
+        assert!(text.contains("key=\"EnableRecoil\" value=\"1\""));
+        assert!(text.contains("EnableRecoilP2\" value=\"0\""));
+        assert!(text.contains("IAgreeRecoilTermsInLicense\" value=\"1\""));
+        assert!(text.contains("RecoilTrigger\" value=\"1\""));
+        assert!(text.contains("RecoilStrength\" value=\"5\""));
+        assert!(turned_on.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(turned_on.windows(2).any(|pair| pair == b"\r\n"));
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        setup.set(false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        for entry in fs::read_dir(&setup.driver).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".aimborder-recoil-"),
+                "{}",
+                name.to_string_lossy()
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_recoil_keeps_quote_style_and_attribute_order() {
+        let swapped = rewrite_recoil(br#"<add value="0" key="EnableRecoil"/>"#, true).unwrap();
+        assert_eq!(swapped, br#"<add value="1" key="EnableRecoil"/>"#);
+        let quoted = rewrite_recoil(br#"<add key='EnableRecoil' value='1'/>"#, false).unwrap();
+        assert_eq!(quoted, br#"<add key='EnableRecoil' value='0'/>"#);
+        let err = rewrite_recoil(br#"<add key="EnableRecoil" value="true"/>"#, false).unwrap_err();
+        assert!(err.to_string().contains("0 or 1"), "{err}");
+        let err = rewrite_recoil(br#"<add key="EnableRecoilP2" value="1"/>"#, true).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    #[test]
+    fn recoil_write_refuses_symlink_and_unsafe_files() {
+        let setup = RecoilSetup::new();
+        let original = sample_config('0');
+        let outside = setup._tmp.path().join("outside.config");
+        fs::write(&outside, &original).unwrap();
+        std::os::unix::fs::symlink(&outside, setup.config_path()).unwrap();
+        let err = setup.set(true).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read(&outside).unwrap(), original);
+        assert!(fs::symlink_metadata(setup.config_path())
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        fs::remove_file(setup.config_path()).unwrap();
+        fs::create_dir(setup.config_path()).unwrap();
+        let err = setup.set(true).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        assert!(fs::metadata(setup.config_path()).unwrap().is_dir());
+
+        fs::remove_dir(setup.config_path()).unwrap();
+        let mut file = fs::File::create(setup.config_path()).unwrap();
+        file.write_all(b"keep").unwrap();
+        file.set_len(MAX_DRIVER_CONFIG + 1).unwrap();
+        drop(file);
+        let err = setup.set(true).unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
+        assert_eq!(
+            fs::metadata(setup.config_path()).unwrap().len(),
+            MAX_DRIVER_CONFIG + 1
+        );
+        let mut head = [0_u8; 4];
+        fs::File::open(setup.config_path())
+            .unwrap()
+            .read_exact(&mut head)
+            .unwrap();
+        assert_eq!(&head, b"keep");
+    }
+
+    #[test]
+    fn recoil_edit_leaves_calibration_and_a_bad_value_alone() {
+        let setup = RecoilSetup::new();
+        let original = sample_config('0');
+        fs::write(setup.config_path(), &original).unwrap();
+        write_fake_proc(
+            &setup.proc_root,
+            "15",
+            b"mono\0LightgunMono.exe\0sdl\0",
+            &setup.driver,
+            fsutil::current_uid(),
+            15,
+        );
+        let err = setup.set(true).unwrap_err();
+        assert!(err.to_string().contains("calibration"), "{err}");
+        assert_eq!(fs::read(setup.config_path()).unwrap(), original);
+
+        fs::remove_dir_all(setup.proc_root.join("15")).unwrap();
+        fs::write(
+            setup.config_path(),
+            b"<add key=\"EnableRecoil\" value=\"true\" />",
+        )
+        .unwrap();
+        let err = setup.set(false).unwrap_err();
+        assert!(err.to_string().contains("0 or 1"), "{err}");
+        assert_eq!(
+            fs::read(setup.config_path()).unwrap(),
+            b"<add key=\"EnableRecoil\" value=\"true\" />"
+        );
+    }
+
+    #[test]
+    fn driver_status_json_serializes_recoil() {
+        for (recoil, expected) in [
+            (Some(true), serde_json::Value::Bool(true)),
+            (Some(false), serde_json::Value::Bool(false)),
+            (None, serde_json::Value::Null),
+        ] {
+            let status = DriverStatus {
+                state: "stopped".into(),
+                autostart: false,
+                message: String::new(),
+                recoil,
+            };
+            let value = serde_json::to_value(&status).unwrap();
+            assert_eq!(value["recoil"], expected);
+            let back: DriverStatus = serde_json::from_value(value).unwrap();
+            assert_eq!(back, status);
+        }
+        let old = serde_json::json!({
+            "state": "running",
+            "autostart": true,
+            "message": ""
+        });
+        let back: DriverStatus = serde_json::from_value(old).unwrap();
+        assert_eq!(back.recoil, None);
     }
 }

@@ -234,7 +234,10 @@ impl Session {
                 self.ok(Effect::Quit, false, false, false)
             }
             Request::DriverAutostart { enabled } => self.set_driver_autostart(enabled),
-            Request::DriverStart | Request::DriverStop | Request::DriverCalibrate => {
+            Request::DriverStart
+            | Request::DriverStop
+            | Request::DriverCalibrate
+            | Request::DriverRecoil { .. } => {
                 self.fail("the daemon did not handle the driver command")
             }
         }

@@ -109,6 +109,15 @@ enum DriverAction {
     Stop,
     /// Print driver status. Does not start the daemon or the driver.
     Status,
+    /// Turn player 1 recoil on or off, or print it.
+    ///
+    /// This edits `EnableRecoil` in `LightgunMono.exe.config`. When the normal
+    /// driver is already running, it is restarted. A stopped driver stays stopped.
+    Recoil {
+        /// `on`, `off`, or `status`.
+        #[arg(value_parser = ["on", "off", "status"])]
+        state: String,
+    },
     /// Run calibration. The daemon hides AimBorder's border until it finishes.
     Calibrate,
     /// Remember whether per-game auto-show may start the driver.
@@ -277,13 +286,31 @@ fn driver_command(config: Option<&Path>, action: DriverAction) -> Result<()> {
             let Some(driver) = report.driver else {
                 return Err(Error::new("driver status is unavailable"));
             };
-            println!("driver: {}", driver.state);
-            println!("driver_autostart: {}", driver.autostart);
-            if !driver.message.is_empty() {
-                println!("driver_message: {}", driver.message);
-            }
+            print_driver(&driver);
             Ok(())
         }
+        DriverAction::Recoil { state } => match state.as_str() {
+            "status" => {
+                let loaded = load_settings(config)?;
+                let enabled = driver::read_recoil(&loaded)?;
+                println!("{}", if enabled { "on" } else { "off" });
+                Ok(())
+            }
+            "on" | "off" => {
+                let enabled = state == "on";
+                if let Some(sock) = running_socket()? {
+                    return exchange_message(&sock, Request::DriverRecoil { enabled });
+                }
+                let loaded = load_settings(config)?;
+                let update = driver::set_recoil(&loaded, enabled, &|| false)?;
+                if let Some(child) = update.child {
+                    drop(child);
+                }
+                println!("{}", driver::recoil_message(enabled, update.restarted));
+                Ok(())
+            }
+            _ => Err(Error::new("recoil state must be on, off, or status")),
+        },
         DriverAction::Start => {
             if let Some(sock) = running_socket()? {
                 return exchange_message(&sock, Request::DriverStart);
@@ -358,13 +385,26 @@ fn print_status(status: &StatusReport, json: bool) -> Result<()> {
     println!("presets: {}", status.presets.join(", "));
     println!("profiles: {}", status.profiles.join(", "));
     if let Some(driver) = &status.driver {
-        println!("driver: {}", driver.state);
-        println!("driver_autostart: {}", driver.autostart);
-        if !driver.message.is_empty() {
-            println!("driver_message: {}", driver.message);
-        }
+        print_driver(driver);
     }
     Ok(())
+}
+
+fn print_driver(driver: &driver::DriverStatus) {
+    println!("driver: {}", driver.state);
+    println!("driver_autostart: {}", driver.autostart);
+    println!("driver_recoil: {}", recoil_word(driver.recoil));
+    if !driver.message.is_empty() {
+        println!("driver_message: {}", driver.message);
+    }
+}
+
+fn recoil_word(recoil: Option<bool>) -> &'static str {
+    match recoil {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "unknown",
+    }
 }
 
 fn exchange_message(sock: &Path, request: Request) -> Result<()> {

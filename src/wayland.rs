@@ -313,6 +313,7 @@ fn answer_request(
         Request::DriverStart => driver_start(tx, supervisor),
         Request::DriverStop => driver_stop(tx, supervisor),
         Request::DriverCalibrate => driver_calibrate(tx, supervisor),
+        Request::DriverRecoil { enabled } => driver_recoil(tx, supervisor, enabled),
         Request::Status => driver_status(tx, supervisor),
         other => forward_client(tx, other),
     }
@@ -335,6 +336,29 @@ fn driver_start(tx: &Sender<DaemonMsg>, supervisor: &Supervisor) -> Response {
         Ok(StartOutcome::AlreadyRunning) => {
             supervisor.note_running();
             Response::done("driver is already running")
+        }
+        Err(err) => {
+            supervisor.set_error(err.to_string());
+            Response::fail(err.to_string())
+        }
+    }
+}
+
+fn driver_recoil(tx: &Sender<DaemonMsg>, supervisor: &Supervisor, enabled: bool) -> Response {
+    if supervisor.is_busy() {
+        return Response::fail("calibration is in progress");
+    }
+    let settings = match snapshot(tx) {
+        Ok(settings) => settings,
+        Err(err) => return Response::fail(err),
+    };
+    match driver::set_recoil(&settings, enabled, &|| supervisor.is_busy()) {
+        Ok(update) => {
+            if let Some(child) = update.child {
+                supervisor.track(child);
+                supervisor.note_running();
+            }
+            Response::done(driver::recoil_message(enabled, update.restarted))
         }
         Err(err) => {
             supervisor.set_error(err.to_string());
@@ -428,6 +452,7 @@ fn driver_status(tx: &Sender<DaemonMsg>, supervisor: &Supervisor) -> Response {
                 state: "unavailable".into(),
                 autostart: false,
                 message: "driver status is unavailable".into(),
+                recoil: None,
             },
         });
     }

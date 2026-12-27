@@ -50,6 +50,7 @@ aimborder set [--primary-color HEX] [--primary-width PCT]
                [--delay-ms MS] [--auto BOOL] [--save]
 aimborder status [--json]
 aimborder driver start|stop|status|calibrate
+aimborder driver recoil on|off|status
 aimborder driver autostart on|off
 aimborder reload
 aimborder quit
@@ -170,7 +171,9 @@ autostart = false
 
 The driver stays running across an AimBorder daemon restart. It is started in its own session, so a short client command cannot kill it. Standard input is closed. Standard output and error append to `$XDG_STATE_HOME/aimborder/driver.log`, or `~/.local/state/aimborder/driver.log` when that variable is unset. On start, a log larger than 2 MiB is moved to `driver.log.1`. When a Sinden lightgun serial port is present (USB `16c0:0f38` on a `ttyACM` device), that session keeps the port as its controlling terminal so a later Wine open cannot hang it up. If the port is missing or cannot be claimed, the driver still starts. After a restart, AimBorder finds it again from its command line, working directory, and user id. Stop still checks the pidfd, start time, and user id before signaling, so a recycled pid is left alone.
 
-`aimborder driver status` is read-only. `state` in the status JSON is `stopped`, `running`, `calibrating`, or `unavailable`.
+`aimborder driver status` is read-only. `state` in the status JSON is `stopped`, `running`, `calibrating`, or `unavailable`. `recoil` is `true`, `false`, or `null`. Plain `aimborder status` prints that as `driver_recoil: on`, `off`, or `unknown`.
+
+`aimborder driver recoil on` and `off` set player 1 `EnableRecoil` in `LightgunMono.exe.config` to `1` or `0`. Only that value changes. `EnableRecoilP2` and the other recoil settings stay as they are, and the rest of the file stays byte for byte. A symlink is left untouched. When the normal driver is already running, AimBorder restarts it so the change takes effect. A stopped driver stays stopped. `aimborder driver recoil status` prints `on` or `off`. This command does not start the daemon. When the daemon is already running, the change goes through it, and a calibration in progress is left alone.
 
 `aimborder driver calibrate` returns as soon as the daemon has taken over. The daemon hides AimBorder's border while calibration runs, because the calibration window draws its own border, and puts the previous border back when calibration exits, fails to launch, crashes, is stopped, or the daemon shuts down. A visible border comes back with the same aspect and settings. A hidden border stays hidden. Auto-show does not map the border over the calibration window. If the normal driver was running, AimBorder stops it, runs calibration, and starts it again afterwards. If it was already stopped, it stays stopped. `aimborder driver stop` during calibration leaves it stopped. A second calibrate request does not start another copy.
 
