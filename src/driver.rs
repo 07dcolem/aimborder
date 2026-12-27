@@ -4,15 +4,20 @@
 //! the program name is always `LightgunMono.exe`, and the arguments are a
 //! fixed set. Nothing in here shells out or uses `sudo`.
 //!
-//! A driver started by AimBorder uses its own process group and null stdio, so
-//! a short CLI (and the plugin's `timeout` wrapper) can exit without killing
-//! it or filling a pipe. The process is not tied to the daemon: after a daemon
-//! restart it is found again by argv, cwd, uid, and start time.
+//! A driver started by AimBorder uses its own session, so a short CLI (and the
+//! plugin's `timeout` wrapper) can exit without killing it. Standard input is
+//! closed. Output goes to a bounded file under the XDG state directory. When a
+//! Sinden serial port is present, that session keeps it as the controlling
+//! terminal so a later Wine open cannot hang it up. The process is not tied to
+//! the daemon: after a daemon restart it is found again by argv, cwd, uid, and
+//! start time.
 
+use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStringExt;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -20,6 +25,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use log::warn;
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::process::{Pid, PidfdFlags, Signal};
 use serde::{Deserialize, Serialize};
@@ -42,6 +48,14 @@ const KILL_WAIT: Duration = Duration::from_millis(300);
 const LOCK_TRIES: u32 = 20;
 const LOCK_PAUSE: Duration = Duration::from_millis(20);
 const PREPARE_LIMIT: Duration = Duration::from_secs(3);
+const SINDEN_VENDOR: u16 = 0x16c0;
+const SINDEN_PRODUCT: u16 = 0x0f38;
+const DRIVER_LOG: &str = "driver.log";
+const DRIVER_LOG_PREV: &str = "driver.log.1";
+const DRIVER_LOG_MAX: u64 = 2 * 1024 * 1024;
+const MAX_TTYS: usize = 256;
+const SYSFS_WALK: usize = 8;
+const CLAIM_WAIT: Duration = Duration::from_secs(2);
 
 const PC_STANDARD: &[&str] = &["PCversion", "Standard", "Lightgun"];
 const PC_UBUNTU: &[&str] = &[
@@ -896,20 +910,7 @@ fn mono_ready() -> Result<()> {
 }
 
 pub fn spawn_detached(program: &Path, args: &[&str], cwd: &Path) -> Result<Child> {
-    if !program.is_absolute() {
-        return Err(Error::new("driver program path must be absolute"));
-    }
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
-        .spawn()
-        .map_err(|err| Error::new(format!("start lightgun driver: {err}")))
+    spawn_process(program, args, cwd, None, None)
 }
 
 fn spawn_driver(resolved: &ResolvedDriver, mode: DriverMode) -> Result<Spawned> {
@@ -921,7 +922,21 @@ fn spawn_driver(resolved: &ResolvedDriver, mode: DriverMode) -> Result<Spawned> 
     if mode == DriverMode::Calibrate {
         args.push("sdl");
     }
-    let mut child = spawn_detached(Path::new(MONO), &args, &resolved.dir)?;
+    let port = current_sinden_port();
+    let log_file = match open_driver_log() {
+        Ok(file) => Some(file),
+        Err(err) => {
+            warn!("lightgun driver log: {err}; discarding driver output");
+            None
+        }
+    };
+    let mut child = spawn_process(
+        Path::new(MONO),
+        &args,
+        &resolved.dir,
+        port.as_deref(),
+        log_file,
+    )?;
     match child.try_wait() {
         Ok(Some(status)) => {
             return Err(Error::new(format!(
@@ -933,6 +948,515 @@ fn spawn_driver(resolved: &ResolvedDriver, mode: DriverMode) -> Result<Spawned> 
     }
     let identity = identity_of(&child, mode)?;
     Ok(Spawned { child, identity })
+}
+
+fn spawn_process(
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    port: Option<&Path>,
+    log_file: Option<File>,
+) -> Result<Child> {
+    if !program.is_absolute() {
+        return Err(Error::new("driver program path must be absolute"));
+    }
+    let port_c = match port {
+        Some(path) => Some(
+            CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| Error::new("serial port path is not valid"))?,
+        ),
+        None => None,
+    };
+    let mut status_write = None;
+    let mut status_read = None;
+    if port_c.is_some() {
+        let (read_end, write_end) =
+            UnixStream::pair().map_err(|err| Error::new(format!("driver status pipe: {err}")))?;
+        status_write = Some(WriteEnd::new(write_end));
+        status_read = Some(read_end);
+    }
+    let status_fd = status_write.as_ref().map(|end| end.fd());
+    let (stdout, stderr) = log_stdio(log_file);
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    // `setsid` creates the session and the process group. Do not also call
+    // `process_group`: that would make the child a group leader and `setsid`
+    // would then fail.
+    arm_new_session(&mut command, port_c, status_fd);
+    let spawned = command.spawn();
+    drop(status_write);
+    let child = spawned.map_err(|err| Error::new(format!("start lightgun driver: {err}")))?;
+    if let Some(port_path) = port {
+        match status_read.as_mut().and_then(read_claim_status) {
+            Some(1) => {}
+            _ => warn!(
+                "could not claim {} as the controlling terminal; starting the driver without it",
+                port_path.display()
+            ),
+        }
+    }
+    Ok(child)
+}
+
+fn log_stdio(log_file: Option<File>) -> (Stdio, Stdio) {
+    let Some(file) = log_file else {
+        return (Stdio::null(), Stdio::null());
+    };
+    match file.try_clone() {
+        Ok(err_file) => (Stdio::from(file), Stdio::from(err_file)),
+        Err(err) => {
+            warn!("lightgun driver log: {err}; discarding driver output");
+            (Stdio::null(), Stdio::null())
+        }
+    }
+}
+
+struct WriteEnd(Option<RawFd>);
+
+impl WriteEnd {
+    fn new(stream: UnixStream) -> Self {
+        Self(Some(stream.into_raw_fd()))
+    }
+
+    fn fd(&self) -> RawFd {
+        self.0.expect("status write end is open")
+    }
+}
+
+impl Drop for WriteEnd {
+    fn drop(&mut self) {
+        if let Some(fd) = self.0.take() {
+            close_raw(fd);
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn close_raw(fd: RawFd) {
+    // SAFETY: `fd` is the write end of a socket pair this process created.
+    unsafe {
+        drop(OwnedFd::from_raw_fd(fd));
+    }
+}
+
+#[allow(unsafe_code)]
+fn arm_new_session(command: &mut Command, port: Option<CString>, status: Option<RawFd>) {
+    // SAFETY: this runs in the forked child, after stdio is in place and
+    // before exec. The closure only calls `setsid`, `open`, `ioctl`, and
+    // `write`. The port path is already a `CString`. A failed terminal claim
+    // does not cancel exec.
+    unsafe {
+        command.pre_exec(move || child_session(port.as_deref(), status));
+    }
+}
+
+fn child_session(port: Option<&CStr>, status: Option<RawFd>) -> io::Result<()> {
+    rustix::process::setsid().map_err(rustix_io)?;
+    if let Some(port) = port {
+        let claimed = claim_controlling_tty(port);
+        if let Some(fd) = status {
+            write_status(fd, u8::from(claimed));
+        }
+    }
+    Ok(())
+}
+
+fn rustix_io(err: rustix::io::Errno) -> io::Error {
+    io::Error::from_raw_os_error(err.raw_os_error())
+}
+
+/// Open `port` without `O_NOCTTY` or `O_CLOEXEC`, then `TIOCSCTTY`.
+///
+/// Opening a terminal in a session that has none can already make it the
+/// controlling terminal, and the following `TIOCSCTTY` then returns `EPERM`.
+/// That still counts: the descriptor stays open across exec so the kernel
+/// does not drop the terminal when this process is the only holder.
+fn claim_controlling_tty(port: &CStr) -> bool {
+    let fd = match rustix::fs::open(port, OFlags::RDONLY, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(_) => return false,
+    };
+    if rustix::process::ioctl_tiocsctty(&fd).is_ok() || tty_is_our_session(&fd) {
+        std::mem::forget(fd);
+        return true;
+    }
+    false
+}
+
+fn tty_is_our_session(fd: &OwnedFd) -> bool {
+    let Ok(ours) = rustix::process::getsid(None) else {
+        return false;
+    };
+    let Ok(tty_sid) = rustix::termios::tcgetsid(fd) else {
+        return false;
+    };
+    ours == tty_sid
+}
+
+#[allow(unsafe_code)]
+fn write_status(fd: RawFd, byte: u8) {
+    // SAFETY: `fd` is the inherited write end of the parent's socket pair.
+    // `borrow_raw` does not take ownership, so exec still sees the descriptor
+    // and closes it via `CLOEXEC`.
+    let borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(fd) };
+    let _ = rustix::io::write(borrowed, &[byte]);
+}
+
+fn read_claim_status(stream: &mut UnixStream) -> Option<u8> {
+    stream.set_read_timeout(Some(CLAIM_WAIT)).ok()?;
+    let mut buf = [0_u8; 1];
+    match stream.read(&mut buf) {
+        Ok(1) => Some(buf[0]),
+        _ => None,
+    }
+}
+
+fn current_sinden_port() -> Option<PathBuf> {
+    let class = Path::new("/sys/class/tty");
+    let names = find_sinden_ttys(class);
+    if names.is_empty() {
+        warn!(
+            "no Sinden lightgun on a ttyACM device (USB 16c0:0f38); starting the driver without claiming a controlling terminal"
+        );
+        return None;
+    }
+    if names.len() > 1 {
+        warn!(
+            "found {} Sinden lightgun serial ports; claiming /dev/{} only",
+            names.len(),
+            names[0]
+        );
+    }
+    let path = Path::new("/dev").join(&names[0]);
+    if real_char_device(&path) {
+        return Some(path);
+    }
+    warn!(
+        "{} is not a character device; starting the driver without claiming a controlling terminal",
+        path.display()
+    );
+    None
+}
+
+#[cfg(test)]
+fn resolve_sinden_port(class_tty: &Path, dev_dir: &Path) -> Option<PathBuf> {
+    let name = find_sinden_ttys(class_tty).into_iter().next()?;
+    let path = dev_dir.join(name);
+    real_char_device(&path).then_some(path)
+}
+
+fn find_sinden_ttys(class_tty: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(class_tty) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if is_acm_name(&name) {
+            names.push(name);
+        }
+        if names.len() >= MAX_TTYS {
+            break;
+        }
+    }
+    names.sort_by_key(|name| acm_index(name));
+    names.retain(|name| tty_is_sinden(class_tty, name));
+    names
+}
+
+fn is_acm_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("ttyACM") else {
+        return false;
+    };
+    !rest.is_empty() && rest.len() <= 4 && rest.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn acm_index(name: &str) -> u32 {
+    name.trim_start_matches("ttyACM")
+        .parse()
+        .unwrap_or(u32::MAX)
+}
+
+fn tty_is_sinden(class_tty: &Path, name: &str) -> bool {
+    let Some(device) = device_dir(&class_tty.join(name)) else {
+        return false;
+    };
+    if directory_is_sinden(&device) {
+        return true;
+    }
+    let mut current = device;
+    for _ in 0..SYSFS_WALK {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current || parent.as_os_str().is_empty() || parent == Path::new("/") {
+            break;
+        }
+        current = parent.to_path_buf();
+        if directory_is_sinden(&current) {
+            return true;
+        }
+    }
+    false
+}
+
+fn device_dir(tty: &Path) -> Option<PathBuf> {
+    let link = tty.join("device");
+    match fs::read_link(&link) {
+        Ok(target) => {
+            let joined = if target.is_absolute() {
+                target
+            } else {
+                tty.join(target)
+            };
+            Some(normalize_path(&joined))
+        }
+        Err(_) => {
+            let meta = fs::symlink_metadata(&link).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            Some(link)
+        }
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn directory_is_sinden(dir: &Path) -> bool {
+    ids_are_sinden(dir) || uevent_is_sinden(&dir.join("uevent"))
+}
+
+fn ids_are_sinden(dir: &Path) -> bool {
+    let Some(vendor) = read_text(&dir.join("idVendor"), 16) else {
+        return false;
+    };
+    let Some(product) = read_text(&dir.join("idProduct"), 16) else {
+        return false;
+    };
+    parse_hex_id(&vendor) == Some(SINDEN_VENDOR) && parse_hex_id(&product) == Some(SINDEN_PRODUCT)
+}
+
+fn uevent_is_sinden(path: &Path) -> bool {
+    let Some(text) = read_text(path, 4096) else {
+        return false;
+    };
+    for line in text.split(['\n', '\0']) {
+        let Some(rest) = line.strip_prefix("PRODUCT=") else {
+            continue;
+        };
+        let mut parts = rest.split('/');
+        let vendor = parts.next().unwrap_or("");
+        let product = parts.next().unwrap_or("");
+        return parse_hex_id(vendor) == Some(SINDEN_VENDOR)
+            && parse_hex_id(product) == Some(SINDEN_PRODUCT);
+    }
+    false
+}
+
+fn parse_hex_id(text: &str) -> Option<u16> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 4 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(text, 16).ok()
+}
+
+fn read_text(path: &Path, max: usize) -> Option<String> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let stat = fsutil::fstat_fd(&fd).ok()?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file() {
+        return None;
+    }
+    let mut file = File::from(fd);
+    let mut buf = vec![0_u8; max.saturating_add(1)];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
+    }
+    if filled > max {
+        return None;
+    }
+    buf.truncate(filled);
+    String::from_utf8(buf).ok()
+}
+
+fn real_char_device(path: &Path) -> bool {
+    let Ok(stat) = rustix::fs::lstat(path) else {
+        return false;
+    };
+    FileType::from_raw_mode(stat.st_mode).is_char_device()
+}
+
+fn open_driver_log() -> Result<File> {
+    open_driver_log_in(&crate::paths::state_dir()?)
+}
+
+fn open_driver_log_in(dir: &Path) -> Result<File> {
+    ensure_state_dir(dir)?;
+    let path = dir.join(DRIVER_LOG);
+    let previous = dir.join(DRIVER_LOG_PREV);
+    bound_driver_log(&path, &previous)?;
+    open_log_file(&path)
+}
+
+fn ensure_state_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(meta) = fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() {
+                    return Err(Error::new(format!("{} is a symlink", parent.display())));
+                }
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(Error::new(format!("{} is a symlink", path.display())));
+        }
+    }
+    fsutil::ensure_private_dir(path)
+}
+
+/// Keep `driver.log` from growing without a bound.
+///
+/// A log over 2 MiB is renamed to `driver.log.1`, replacing a previous regular
+/// file of that name. A symlink, or anything else that is not a regular file,
+/// is left alone and the live log is truncated instead.
+fn bound_driver_log(path: &Path, previous: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(Error::new(format!("{}: {err}", path.display()))),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(Error::new(format!("{} is a symlink", path.display())));
+    }
+    if !meta.is_file() {
+        return Err(Error::new(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() <= DRIVER_LOG_MAX {
+        return Ok(());
+    }
+    match fs::symlink_metadata(previous) {
+        Ok(old) if old.file_type().is_symlink() || !old.is_file() => truncate_regular(path),
+        Err(err) if err.kind() != ErrorKind::NotFound => {
+            Err(Error::new(format!("{}: {err}", previous.display())))
+        }
+        Ok(_) | Err(_) => {
+            fs::rename(path, previous).map_err(|err| Error::new(format!("driver log: {err}")))
+        }
+    }
+}
+
+fn truncate_regular(path: &Path) -> Result<()> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| Error::new(format!("{}: {err}", path.display())))?;
+    let stat = fsutil::fstat_fd(&fd)?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file() {
+        return Err(Error::new(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    rustix::fs::ftruncate(&fd, 0).map_err(|err| Error::new(format!("driver log: {err}")))
+}
+
+fn open_log_file(path: &Path) -> Result<File> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(Error::new(format!("{} is a symlink", path.display())));
+        }
+        if !meta.is_file() {
+            return Err(Error::new(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+    }
+    let fd = fsutil::with_private_umask(|| {
+        rustix::fs::open(
+            path,
+            OFlags::WRONLY
+                | OFlags::CREATE
+                | OFlags::APPEND
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+    })
+    .map_err(|err| Error::new(format!("{}: {err}", path.display())))?;
+    let stat = fsutil::fstat_fd(&fd)?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file() {
+        return Err(Error::new(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if stat.st_uid != fsutil::current_uid() || stat.st_nlink != 1 {
+        return Err(Error::new(format!(
+            "{} is not a private regular file",
+            path.display()
+        )));
+    }
+    if fsutil::mode_bits(stat.st_mode) != 0o600 {
+        rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o600))
+            .map_err(|err| Error::new(format!("driver log: {err}")))?;
+        let again = fsutil::fstat_fd(&fd)?;
+        if fsutil::mode_bits(again.st_mode) != 0o600 || again.st_nlink != 1 {
+            return Err(Error::new(format!(
+                "{} could not be kept at mode 0600",
+                path.display()
+            )));
+        }
+    }
+    if stat.st_size < 0 || stat.st_size as u64 > DRIVER_LOG_MAX {
+        rustix::fs::ftruncate(&fd, 0).map_err(|err| Error::new(format!("driver log: {err}")))?;
+    }
+    let mut flags =
+        rustix::fs::fcntl_getfl(&fd).map_err(|err| Error::new(format!("driver log: {err}")))?;
+    flags.remove(OFlags::NONBLOCK);
+    rustix::fs::fcntl_setfl(&fd, flags).map_err(|err| Error::new(format!("driver log: {err}")))?;
+    Ok(File::from(fd))
 }
 
 fn identity_of(child: &Child, mode: DriverMode) -> Result<ProcIdentity> {
@@ -1372,6 +1896,7 @@ fn kill_child(mut child: Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
     fn touch_exe(dir: &Path) {
@@ -1769,6 +2294,155 @@ mod tests {
         let group = rustix::process::getpgid(Some(pid)).unwrap();
         let ours = rustix::process::getpgrp();
         assert_ne!(group, ours);
+        let sid = rustix::process::getsid(Some(pid)).unwrap();
+        assert_eq!(sid, pid);
+        assert_ne!(sid, rustix::process::getsid(None).unwrap());
+    }
+
+    fn write_ids(dir: &Path, vendor: &str, product: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("idVendor"), vendor).unwrap();
+        fs::write(dir.join("idProduct"), product).unwrap();
+    }
+
+    #[test]
+    fn sinden_tty_matches_ids_uevent_and_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let class = tmp.path().join("class/tty");
+        write_ids(&class.join("ttyACM2/device"), "16c0\n", "0f38\n");
+        write_ids(&class.join("ttyACM0/device"), "16c0\n", "0f01\n");
+        write_ids(&class.join("ttyUSB0/device"), "16c0\n", "0f38\n");
+
+        let uevent = class.join("ttyACM4/device");
+        fs::create_dir_all(&uevent).unwrap();
+        fs::write(
+            uevent.join("uevent"),
+            "DEVTYPE=usb_interface\nPRODUCT=16c0/f38/101\n",
+        )
+        .unwrap();
+
+        let usb = tmp.path().join("devices/1-2");
+        write_ids(&usb, "16C0\n", "0F38\n");
+        let iface = usb.join("1-2:1.0");
+        fs::create_dir_all(&iface).unwrap();
+        let linked = class.join("ttyACM1");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(&iface, linked.join("device")).unwrap();
+
+        assert_eq!(
+            find_sinden_ttys(&class),
+            ["ttyACM1", "ttyACM2", "ttyACM4"].map(str::to_string)
+        );
+        assert!(resolve_sinden_port(&class, &tmp.path().join("dev")).is_none());
+    }
+
+    #[test]
+    fn sinden_tty_ignores_non_matching_and_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let class = tmp.path().join("class/tty");
+        fs::create_dir_all(&class).unwrap();
+        assert!(find_sinden_ttys(&class).is_empty());
+        write_ids(&class.join("ttyACM0/device"), "16c0\n", "0f01\n");
+        write_ids(&class.join("ttyACM3/device"), "1234\n", "0f38\n");
+        fs::create_dir_all(class.join("ttyACM9/device")).unwrap();
+        assert!(find_sinden_ttys(&class).is_empty());
+    }
+
+    #[test]
+    fn sinden_port_rejects_symlink_and_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let class = tmp.path().join("class/tty");
+        write_ids(&class.join("ttyACM0/device"), "16c0\n", "0f38\n");
+        let dev = tmp.path().join("dev");
+        fs::create_dir(&dev).unwrap();
+        let outside = dev.join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, dev.join("ttyACM0")).unwrap();
+        assert!(resolve_sinden_port(&class, &dev).is_none());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+
+        fs::remove_file(dev.join("ttyACM0")).unwrap();
+        fs::write(dev.join("ttyACM0"), b"not a device").unwrap();
+        assert!(resolve_sinden_port(&class, &dev).is_none());
+    }
+
+    #[test]
+    fn driver_log_rotates_and_refuses_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        let log = dir.join("driver.log");
+        let previous = dir.join("driver.log.1");
+
+        fs::create_dir(&dir).unwrap();
+        let mut created = fs::File::create(&log).unwrap();
+        created.write_all(b"old-log").unwrap();
+        created.set_len(DRIVER_LOG_MAX + 8).unwrap();
+        drop(created);
+        let opened = open_driver_log_in(&dir).unwrap();
+        drop(opened);
+        let rotated = fs::read(&previous).unwrap();
+        assert!(rotated.starts_with(b"old-log"), "{rotated:?}");
+        assert!(rotated.len() > DRIVER_LOG_MAX as usize);
+        let meta = fs::metadata(&log).unwrap();
+        assert!(meta.len() <= DRIVER_LOG_MAX);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(!previous.is_symlink());
+
+        fs::write(&log, b"hello").unwrap();
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut again = open_driver_log_in(&dir).unwrap();
+        again.write_all(b"!").unwrap();
+        drop(again);
+        assert_eq!(fs::read(&log).unwrap(), b"hello!");
+
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&outside, &log).unwrap();
+        assert!(open_driver_log_in(&dir).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(&log).unwrap().file_type().is_symlink());
+
+        fs::remove_file(&log).unwrap();
+        let mut big = fs::File::create(&log).unwrap();
+        big.write_all(b"live").unwrap();
+        big.set_len(DRIVER_LOG_MAX + 4).unwrap();
+        drop(big);
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&previous).unwrap();
+        std::os::unix::fs::symlink(&outside, &previous).unwrap();
+        let truncated = open_driver_log_in(&dir).unwrap();
+        drop(truncated);
+        assert!(fs::symlink_metadata(&previous)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert!(fs::metadata(&log).unwrap().len() <= DRIVER_LOG_MAX);
+
+        let link_dir = tmp.path().join("linkdir");
+        std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+        assert!(open_driver_log_in(&link_dir).is_err());
+    }
+
+    #[test]
+    fn detached_spawn_appends_to_the_driver_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        fs::create_dir(&dir).unwrap();
+        let log = open_driver_log_in(&dir).unwrap();
+        let mut child = spawn_process(
+            Path::new("/bin/echo"),
+            &["logged-line"],
+            tmp.path(),
+            None,
+            Some(log),
+        )
+        .unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        let text = fs::read_to_string(dir.join("driver.log")).unwrap();
+        assert!(text.contains("logged-line"), "{text}");
     }
 
     #[test]

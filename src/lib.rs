@@ -1,4 +1,5 @@
-#![forbid(unsafe_code)]
+// `deny` so driver startup can allow one `pre_exec` that calls `setsid`.
+#![deny(unsafe_code)]
 
 mod color;
 pub mod config;

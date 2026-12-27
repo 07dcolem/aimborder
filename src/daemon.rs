@@ -12,7 +12,8 @@ use log::info;
 use crate::wayland;
 
 pub fn run(config_path: Option<&Path>) -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .try_init();
     let path = paths::resolve_config_path(config_path)?;
     let loaded = config::load_config(&path)?;
     info!("config {}", path.display());

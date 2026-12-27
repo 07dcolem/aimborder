@@ -134,6 +134,8 @@ enum ConfigAction {
 }
 
 pub fn run() -> Result<()> {
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .try_init();
     let cli = Cli::parse();
     let config = cli.config;
     match cli.command {
