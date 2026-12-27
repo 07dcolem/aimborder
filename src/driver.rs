@@ -1207,7 +1207,11 @@ fn acm_index(name: &str) -> u32 {
 }
 
 fn tty_is_sinden(class_tty: &Path, name: &str) -> bool {
-    let Some(device) = device_dir(&class_tty.join(name)) else {
+    // `{root}/class/tty/<name>`. The USB tree lives under that same root.
+    let Some(sysfs_root) = class_tty.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let Some(device) = device_dir(&class_tty.join(name), sysfs_root) else {
         return false;
     };
     if directory_is_sinden(&device) {
@@ -1229,39 +1233,19 @@ fn tty_is_sinden(class_tty: &Path, name: &str) -> bool {
     false
 }
 
-fn device_dir(tty: &Path) -> Option<PathBuf> {
-    let link = tty.join("device");
-    match fs::read_link(&link) {
-        Ok(target) => {
-            let joined = if target.is_absolute() {
-                target
-            } else {
-                tty.join(target)
-            };
-            Some(normalize_path(&joined))
-        }
-        Err(_) => {
-            let meta = fs::symlink_metadata(&link).ok()?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return None;
-            }
-            Some(link)
-        }
+fn device_dir(tty: &Path, sysfs_root: &Path) -> Option<PathBuf> {
+    // `/sys/class/tty/ttyACM0` is a symlink into `/sys/devices/.../tty/ttyACM0`,
+    // and `device` is relative to that resolved directory (`../../../1-2.2:1.0`).
+    // Joining the link text onto the class path collapses to `/sys/1-2.2:1.0`.
+    let canonical = fs::canonicalize(tty.join("device")).ok()?;
+    if !fs::symlink_metadata(&canonical).ok()?.is_dir() {
+        return None;
     }
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
+    let root = fs::canonicalize(sysfs_root).ok()?;
+    if !canonical.starts_with(&root) {
+        return None;
     }
-    out
+    Some(canonical)
 }
 
 fn directory_is_sinden(dir: &Path) -> bool {
@@ -2921,6 +2905,50 @@ mod tests {
         write_ids(&class.join("ttyACM3/device"), "1234\n", "0f38\n");
         fs::create_dir_all(class.join("ttyACM9/device")).unwrap();
         assert!(find_sinden_ttys(&class).is_empty());
+    }
+
+    #[test]
+    fn sinden_tty_follows_real_sysfs_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sys = tmp.path().join("sys");
+        let class = sys.join("class/tty");
+        fs::create_dir_all(&class).unwrap();
+
+        let iface = sys.join("devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.2/1-2.2:1.0");
+        let tty_dir = iface.join("tty/ttyACM0");
+        fs::create_dir_all(&tty_dir).unwrap();
+        fs::write(
+            iface.join("uevent"),
+            "DEVTYPE=usb_interface\nPRODUCT=16c0/f38/100\n",
+        )
+        .unwrap();
+        write_ids(iface.parent().unwrap(), "16c0\n", "0f38\n");
+        std::os::unix::fs::symlink("../../../1-2.2:1.0", tty_dir.join("device")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2.2/1-2.2:1.0/tty/ttyACM0",
+            class.join("ttyACM0"),
+        )
+        .unwrap();
+
+        let device = device_dir(&class.join("ttyACM0"), &sys).unwrap();
+        assert_eq!(device, fs::canonicalize(&iface).unwrap());
+        assert!(device.starts_with(fs::canonicalize(&sys).unwrap()));
+
+        let names = find_sinden_ttys(&class);
+        assert_eq!(
+            names
+                .first()
+                .map(|name| Path::new("/dev").join(name))
+                .as_deref(),
+            Some(Path::new("/dev/ttyACM0"))
+        );
+
+        let outside = tmp.path().join("outside");
+        write_ids(&outside, "16c0\n", "0f38\n");
+        let escaped = class.join("ttyACM1");
+        fs::create_dir_all(&escaped).unwrap();
+        std::os::unix::fs::symlink(&outside, escaped.join("device")).unwrap();
+        assert_eq!(find_sinden_ttys(&class), ["ttyACM0".to_string()]);
     }
 
     #[test]
