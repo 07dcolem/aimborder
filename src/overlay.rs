@@ -182,6 +182,7 @@ mod tests {
             size_w: 1920,
             size_h: 1080,
             focus_history: focus,
+            pid: None,
         }
     }
 

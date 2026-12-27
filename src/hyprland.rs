@@ -47,6 +47,8 @@ pub struct HyprWindow {
     pub address: String,
     pub class: String,
     pub title: String,
+    /// Owning process, when Hyprland reported one. Used only to read that pid.
+    pub pid: Option<u32>,
     pub xwayland: bool,
     pub fullscreen: i64,
     pub tags: Vec<String>,
@@ -327,6 +329,7 @@ fn parse_window(item: &Value) -> Option<HyprWindow> {
         address: address.to_string(),
         class,
         title,
+        pid: window_pid(item),
         xwayland: item
             .get("xwayland")
             .and_then(Value::as_bool)
@@ -345,6 +348,12 @@ fn parse_window(item: &Value) -> Option<HyprWindow> {
             .and_then(Value::as_i64)
             .unwrap_or(i64::MAX),
     })
+}
+
+fn window_pid(item: &Value) -> Option<u32> {
+    item.get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
 }
 
 fn bounded_text(value: &str) -> String {
@@ -417,10 +426,7 @@ pub fn parse_clients(value: &Value) -> Vec<HyprClient> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let pid = item
-                .get("pid")
-                .and_then(Value::as_u64)
-                .and_then(|pid| u32::try_from(pid).ok());
+            let pid = window_pid(item);
             Some(HyprClient {
                 address,
                 class,
@@ -619,10 +625,12 @@ mod tests {
             "monitor": 0,
             "at": [960, 0],
             "size": [1920, 1080],
-            "focusHistoryID": 0
+            "focusHistoryID": 0,
+            "pid": 42
         }]);
         let parsed = parse_windows(&windows);
         assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].pid, Some(42));
         assert!(parsed[0].xwayland);
         assert_eq!(parsed[0].tags, vec!["game".to_string()]);
         assert_eq!(parsed[0].size_w, 1920);

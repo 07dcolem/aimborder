@@ -334,6 +334,15 @@ mod tests {
     }
 
     #[test]
+    fn marker_positions_allow_negatives_inside_the_existing_range() {
+        validate_marker(&sample("DP-1", -100, -20)).unwrap();
+        validate_marker(&sample("DP-1", -100_000, -100_000)).unwrap();
+        validate_marker(&sample("DP-1", 100_000, 100_000)).unwrap();
+        assert!(validate_marker(&sample("DP-1", -100_001, 0)).is_err());
+        assert!(validate_marker(&sample("DP-1", 0, 100_001)).is_err());
+    }
+
+    #[test]
     fn hint_follows_the_cursor_and_the_monitor_scale() {
         let marker = sample("eDP-2", 1000, 4);
         let near_cursor = hint_rects(

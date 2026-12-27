@@ -115,9 +115,11 @@ enum MarkerAction {
     Set {
         #[arg(long)]
         monitor: String,
-        #[arg(long)]
+        /// Global logical pixels. Negative values are monitors left of or above the origin.
+        #[arg(long, allow_negative_numbers = true)]
         x: i32,
-        #[arg(long)]
+        /// Global logical pixels. Negative values are monitors left of or above the origin.
+        #[arg(long, allow_negative_numbers = true)]
         y: i32,
         #[arg(long)]
         width: i32,
@@ -569,5 +571,84 @@ fn parse_bool(value: &str) -> std::result::Result<bool, String> {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(format!("expected a boolean, got {value:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marker_coords(argv: &[&str]) -> (i32, i32) {
+        let cli = Cli::try_parse_from(argv).unwrap_or_else(|err| panic!("{err}"));
+        match cli.command {
+            Commands::Marker {
+                action: MarkerAction::Set { x, y, .. },
+            } => (x, y),
+            _ => panic!("expected marker set"),
+        }
+    }
+
+    #[test]
+    fn marker_set_accepts_negative_coordinates() {
+        assert_eq!(
+            marker_coords(&[
+                "aimborder",
+                "marker",
+                "set",
+                "--monitor",
+                "DP-1",
+                "--x",
+                "-100",
+                "--y",
+                "-20",
+                "--width",
+                "32",
+                "--height",
+                "24",
+                "--pid",
+                "1000",
+            ]),
+            (-100, -20)
+        );
+        assert_eq!(
+            marker_coords(&[
+                "aimborder",
+                "marker",
+                "set",
+                "--monitor",
+                "DP-1",
+                "--x=-100000",
+                "--y=-100000",
+                "--width",
+                "32",
+                "--height",
+                "24",
+                "--pid",
+                "1000",
+            ]),
+            (-100_000, -100_000)
+        );
+    }
+
+    #[test]
+    fn marker_size_does_not_take_a_leading_hyphen() {
+        let result = Cli::try_parse_from([
+            "aimborder",
+            "marker",
+            "set",
+            "--monitor",
+            "DP-1",
+            "--x",
+            "0",
+            "--y",
+            "0",
+            "--width",
+            "-1",
+            "--height",
+            "24",
+            "--pid",
+            "1000",
+        ]);
+        assert!(result.is_err());
     }
 }

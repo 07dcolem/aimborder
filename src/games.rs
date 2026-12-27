@@ -1,7 +1,9 @@
 //! Choose one Hyprland window to fullscreen while the border is shown.
 //!
-//! The decision is pure. The daemon sends the Hyprland command; this module
-//! never opens a socket. On any other desktop there is nothing to decide.
+//! The daemon sends the Hyprland command; this module never opens a socket.
+//! A process rule reads `/proc` for that window's own pid. Another process
+//! that matches the pattern does not qualify the window. On any other
+//! desktop there is nothing to decide.
 
 use std::collections::HashSet;
 
@@ -95,33 +97,59 @@ fn qualifies(window: &HyprWindow, rules: &[AutoRule], border: &[&HyprMonitor]) -
 }
 
 fn qualifies_known(window: &HyprWindow, rules: &[AutoRule]) -> bool {
-    steam_app_class(&window.class)
+    if steam_app_class(&window.class)
         || window.class.eq_ignore_ascii_case("steam_proton")
         || window
             .tags
             .iter()
             .any(|tag| tag.eq_ignore_ascii_case("game"))
-        || rules.iter().any(|rule| {
-            rule_matches(
-                rule,
-                &[ObservedWindow {
-                    class: window.class.clone(),
-                    title: window.title.clone(),
-                    process: String::new(),
-                    cmdline: String::new(),
-                }],
-                &[],
-            )
-        })
+    {
+        return true;
+    }
+    if rules.is_empty() {
+        return false;
+    }
+    let observed = observed_window(window, rules);
+    rules
+        .iter()
+        .any(|rule| rule_matches(rule, std::slice::from_ref(&observed), &[]))
+}
+
+/// Class and title come from the window. Process fields come only from its pid.
+fn observed_window(window: &HyprWindow, rules: &[AutoRule]) -> ObservedWindow {
+    let (process, cmdline) = if rules.iter().any(|rule| rule.process.is_some()) {
+        process_for_pid(window.pid)
+    } else {
+        (String::new(), String::new())
+    };
+    ObservedWindow {
+        class: window.class.clone(),
+        title: window.title.clone(),
+        process,
+        cmdline,
+    }
+}
+
+fn process_for_pid(pid: Option<u32>) -> (String, String) {
+    let Some(pid) = pid else {
+        return (String::new(), String::new());
+    };
+    crate::procscan::lookup(pid)
+        .map(|info| (info.comm, info.cmdline))
+        .unwrap_or_default()
 }
 
 pub fn steam_app_class(class: &str) -> bool {
-    const PREFIX: &str = "steam_app_";
-    if class.len() < PREFIX.len() || !class[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+    const PREFIX: &[u8] = b"steam_app_";
+    let bytes = class.as_bytes();
+    let Some(head) = bytes.get(..PREFIX.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(PREFIX) {
         return false;
     }
-    let rest = &class[PREFIX.len()..];
-    !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
+    let rest = &bytes[PREFIX.len()..];
+    !rest.is_empty() && rest.iter().all(u8::is_ascii_digit)
 }
 
 fn covers_a_border_monitor(window: &HyprWindow, border: &[&HyprMonitor]) -> bool {
@@ -180,6 +208,7 @@ mod tests {
             size_w: 800,
             size_h: 600,
             focus_history: focus,
+            pid: None,
         }
     }
 
@@ -195,9 +224,22 @@ mod tests {
     fn steam_app_class_is_digits_only() {
         assert!(steam_app_class("steam_app_0"));
         assert!(steam_app_class("steam_app_12345"));
+        assert!(steam_app_class("STEAM_APP_7"));
         assert!(!steam_app_class("steam_app_battlenet"));
         assert!(!steam_app_class("steam_app_"));
         assert!(!steam_app_class("steam"));
+        // A multibyte character that straddles byte 10 must not panic.
+        assert!(!steam_app_class("steam_appé"));
+        assert!(!steam_app_class("steam_ap你"));
+        assert!(!steam_app_class("steam_app_1é"));
+        assert!(select_fullscreen(
+            &[window("0xabc", "steam_appé", 0)],
+            &edp(),
+            &[],
+            &border("eDP-2"),
+            &HashSet::new()
+        )
+        .is_none());
     }
 
     #[test]
@@ -355,6 +397,96 @@ mod tests {
                 address: "0x222".into()
             })
         );
+    }
+
+    fn process_rule(pattern: &str) -> AutoRule {
+        AutoRule {
+            name: "process".into(),
+            window_class: None,
+            window_title: None,
+            process: Some(pattern.to_string()),
+            profile: None,
+            preset: None,
+            delay_ms: None,
+        }
+    }
+
+    #[test]
+    fn process_rule_matches_only_the_windows_own_pid() {
+        let me = crate::procscan::lookup(std::process::id()).expect("this process is in /proc");
+        let pattern = std::env::current_exe()
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .filter(|name| crate::rules::process_matches(name, &me.comm, &me.cmdline))
+            .unwrap_or(me.comm.clone());
+        assert!(
+            crate::rules::process_matches(&pattern, &me.comm, &me.cmdline),
+            "pattern {pattern} should match this process"
+        );
+        let rule = process_rule(&pattern);
+        let mut mine = window("0xabc", "notgame", 0);
+        mine.pid = Some(me.pid);
+        assert_eq!(
+            select_fullscreen(
+                &[mine],
+                &edp(),
+                std::slice::from_ref(&rule),
+                &border("eDP-2"),
+                &HashSet::new()
+            ),
+            Some(FullscreenPlan::Set {
+                address: "0xabc".into()
+            })
+        );
+
+        let stranger = crate::procscan::scan_processes()
+            .unwrap()
+            .into_iter()
+            .find(|proc| {
+                proc.pid != me.pid
+                    && !crate::rules::process_matches(&pattern, &proc.comm, &proc.cmdline)
+            })
+            .expect("another process that does not match this test");
+        let mut other = window("0xdef", "notgame", 0);
+        other.pid = Some(stranger.pid);
+        assert!(
+            select_fullscreen(
+                &[other.clone()],
+                &edp(),
+                std::slice::from_ref(&rule),
+                &border("eDP-2"),
+                &HashSet::new()
+            )
+            .is_none(),
+            "a different pid is not fullscreened because this process matches"
+        );
+
+        let mut behind = window("0xabc", "notgame", 1);
+        behind.pid = Some(me.pid);
+        assert!(
+            select_fullscreen(
+                &[other, behind],
+                &edp(),
+                std::slice::from_ref(&rule),
+                &border("eDP-2"),
+                &HashSet::new()
+            )
+            .is_none(),
+            "a focused window is not fullscreened because some other process matches"
+        );
+
+        let no_pid = window("0x111", "notgame", 0);
+        assert!(select_fullscreen(
+            &[no_pid],
+            &edp(),
+            &[rule],
+            &border("eDP-2"),
+            &HashSet::new()
+        )
+        .is_none());
     }
 
     #[test]

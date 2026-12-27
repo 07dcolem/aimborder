@@ -2,9 +2,10 @@
 //!
 //! The saved value is written before the setting changes. A crash leaves that
 //! file, and the next start (or `aimborder hide` with no daemon) puts it back
-//! only when the live value is still the `false` this program set. The file
-//! is tied to one Hyprland instance signature. This module does not know
-//! whether the caller is talking to a real compositor.
+//! only when the live value is still the `false` this program set. A failed
+//! write keeps the file unless a following read shows the setting is still
+//! on. The file is tied to one Hyprland instance signature. This module does
+//! not know whether the caller is talking to a real compositor.
 
 use std::path::{Path, PathBuf};
 
@@ -80,7 +81,16 @@ impl ResizeHold {
             },
         )?;
         if let Err(err) = io.set_resize_on_border(false) {
-            let _ = clear_record(state_dir);
+            // A timeout can return after Hyprland has already applied `false`.
+            // Drop the record only when a read shows the setting is still on.
+            match io.read_resize_on_border() {
+                Ok(true) => {
+                    let _ = clear_record(state_dir);
+                }
+                Ok(false) | Err(_) => {
+                    self.held = Some(true);
+                }
+            }
             return Err(err);
         }
         self.held = Some(true);
@@ -88,11 +98,14 @@ impl ResizeHold {
     }
 
     /// The border was hidden, or the process is exiting on purpose.
+    /// A failed restore keeps `held` so a later hide or exit can retry.
     pub fn on_hidden(&mut self, io: &mut dyn ResizeIo, state_dir: &Path) -> Result<()> {
-        let Some(original) = self.held.take() else {
+        let Some(original) = self.held else {
             return Ok(());
         };
-        restore_original(original, io, state_dir)
+        restore_original(original, io, state_dir)?;
+        self.held = None;
+        Ok(())
     }
 
     /// A config reload puts the configured value back. Adopt that value and,
@@ -226,19 +239,29 @@ mod tests {
         value: bool,
         fail_read: bool,
         fail_write: bool,
+        /// The write updates `value`, then returns an error.
+        apply_before_error: bool,
+        /// Fail once `reads` is greater than this count. `None` does not.
+        fail_read_after: Option<u32>,
+        reads: u32,
         writes: Vec<bool>,
     }
 
     impl ResizeIo for Fake {
         fn read_resize_on_border(&mut self) -> Result<bool> {
-            if self.fail_read {
+            self.reads = self.reads.saturating_add(1);
+            if self.fail_read || self.fail_read_after.is_some_and(|limit| self.reads > limit) {
                 return Err(Error::new("read failed"));
             }
             Ok(self.value)
         }
 
         fn set_resize_on_border(&mut self, enabled: bool) -> Result<()> {
-            if self.fail_write {
+            if self.fail_write || self.apply_before_error {
+                if self.apply_before_error {
+                    self.value = enabled;
+                    self.writes.push(enabled);
+                }
                 return Err(Error::new("write failed"));
             }
             self.value = enabled;
@@ -308,6 +331,84 @@ mod tests {
         assert!(io.value);
         assert!(load_record(dir.path()).unwrap().is_none());
         assert!(!hold.is_holding());
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_record_unless_the_setting_is_still_on() {
+        let dir = dir();
+        let mut io = Fake {
+            value: true,
+            apply_before_error: true,
+            ..Fake::default()
+        };
+        let mut hold = ResizeHold::new("instance-1");
+        assert!(hold.on_shown(&mut io, dir.path()).is_err());
+        assert!(!io.value);
+        assert_eq!(hold.held, Some(true));
+        assert!(load_record(dir.path()).unwrap().unwrap().resize_on_border);
+
+        io.apply_before_error = false;
+        hold.on_hidden(&mut io, dir.path()).unwrap();
+        assert!(io.value);
+        assert!(!hold.is_holding());
+        assert!(load_record(dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unreadable_write_keeps_the_record_for_a_later_restore() {
+        let dir = dir();
+        let mut io = Fake {
+            value: true,
+            fail_write: true,
+            fail_read_after: Some(1),
+            ..Fake::default()
+        };
+        let mut hold = ResizeHold::new("instance-1");
+        assert!(hold.on_shown(&mut io, dir.path()).is_err());
+        assert!(io.value);
+        assert!(io.writes.is_empty());
+        assert_eq!(hold.held, Some(true));
+        assert!(load_record(dir.path()).unwrap().unwrap().resize_on_border);
+
+        io.fail_write = false;
+        io.fail_read_after = None;
+        hold.on_hidden(&mut io, dir.path()).unwrap();
+        assert!(io.value);
+        assert!(io.writes.is_empty());
+        assert!(!hold.is_holding());
+        assert!(load_record(dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn hide_keeps_the_hold_when_restore_fails_and_a_later_hide_retries() {
+        let dir = dir();
+        let mut io = Fake {
+            value: true,
+            ..Fake::default()
+        };
+        let mut hold = ResizeHold::new("instance-1");
+        hold.on_shown(&mut io, dir.path()).unwrap();
+        io.fail_write = true;
+        assert!(hold.on_hidden(&mut io, dir.path()).is_err());
+        assert_eq!(hold.held, Some(true));
+        assert!(!io.value);
+        assert!(load_record(dir.path()).unwrap().unwrap().resize_on_border);
+
+        io.fail_read = true;
+        assert!(hold.on_hidden(&mut io, dir.path()).is_err());
+        assert!(hold.is_holding());
+        assert!(!io.value);
+
+        io.fail_read = false;
+        io.fail_write = false;
+        hold.on_hidden(&mut io, dir.path()).unwrap();
+        assert!(io.value);
+        assert!(!hold.is_holding());
+        assert!(load_record(dir.path()).unwrap().is_none());
+        assert_eq!(io.writes, vec![false, true]);
+
+        hold.on_hidden(&mut io, dir.path()).unwrap();
+        assert_eq!(io.writes, vec![false, true]);
     }
 
     #[test]

@@ -32,25 +32,34 @@ pub fn scan_processes() -> Result<Vec<ProcessInfo>> {
         let Ok(pid) = name.parse::<u32>() else {
             continue;
         };
-        if pid == 0 {
-            continue;
-        }
-        let dir = entry.path();
-        let Some(comm) = read_proc_text(&dir.join("comm"), MAX_PROC_COMM as u64) else {
+        let Some(info) = lookup_dir(pid, &entry.path()) else {
             continue;
         };
-        let cmdline = read_proc_text(&dir.join("cmdline"), MAX_PROC_CMDLINE as u64)
-            .unwrap_or_default()
-            .replace('\0', " ")
-            .trim()
-            .to_string();
-        let comm = comm.trim_end_matches('\n').trim().to_string();
-        if comm.is_empty() && cmdline.is_empty() {
-            continue;
-        }
-        found.push(ProcessInfo { pid, comm, cmdline });
+        found.push(info);
     }
     Ok(found)
+}
+
+/// `comm` and `cmdline` for one pid. Missing, empty, and unreadable are `None`.
+pub fn lookup(pid: u32) -> Option<ProcessInfo> {
+    lookup_dir(pid, &Path::new("/proc").join(pid.to_string()))
+}
+
+fn lookup_dir(pid: u32, dir: &Path) -> Option<ProcessInfo> {
+    if pid == 0 {
+        return None;
+    }
+    let comm = read_proc_text(&dir.join("comm"), MAX_PROC_COMM as u64)?;
+    let cmdline = read_proc_text(&dir.join("cmdline"), MAX_PROC_CMDLINE as u64)
+        .unwrap_or_default()
+        .replace('\0', " ")
+        .trim()
+        .to_string();
+    let comm = comm.trim_end_matches('\n').trim().to_string();
+    if comm.is_empty() && cmdline.is_empty() {
+        return None;
+    }
+    Some(ProcessInfo { pid, comm, cmdline })
 }
 
 fn read_proc_text(path: &Path, max_bytes: u64) -> Option<String> {
@@ -70,5 +79,9 @@ mod tests {
             .find(|proc| proc.pid == std::process::id())
             .expect("this process is visible in /proc");
         assert!(!me.comm.is_empty() || !me.cmdline.is_empty());
+        let looked = lookup(std::process::id()).expect("lookup sees this process");
+        assert_eq!(looked.pid, me.pid);
+        assert_eq!(looked.comm, me.comm);
+        assert!(lookup(0).is_none());
     }
 }
