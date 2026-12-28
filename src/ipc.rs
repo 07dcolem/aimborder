@@ -72,6 +72,13 @@ pub enum Request {
     DriverRecoil {
         enabled: bool,
     },
+    /// Set player 2 recoil, and restart a normal driver so it takes effect.
+    ///
+    /// `enabled` of `None` flips the current `EnableRecoilP2` digit. The daemon
+    /// reads and writes that digit under the driver lock.
+    DriverRecoilP2 {
+        enabled: Option<bool>,
+    },
 }
 
 impl Request {
@@ -513,5 +520,35 @@ mod tests {
         write_request(&mut a, &request).unwrap();
         let decoded = read_request(&mut b).unwrap();
         assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn driver_recoil_p2_request_round_trips() {
+        for request in [
+            Request::DriverRecoil { enabled: true },
+            Request::DriverRecoilP2 {
+                enabled: Some(true),
+            },
+            Request::DriverRecoilP2 {
+                enabled: Some(false),
+            },
+            Request::DriverRecoilP2 { enabled: None },
+        ] {
+            let bytes = serde_json::to_vec(&request).unwrap();
+            let decoded: Request = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(decoded, request);
+        }
+        let p1 = serde_json::to_string(&Request::DriverRecoil { enabled: false }).unwrap();
+        assert!(p1.contains("\"cmd\":\"driver_recoil\""));
+        assert!(!p1.contains("recoil_p2"));
+        let p2 = serde_json::to_string(&Request::DriverRecoilP2 {
+            enabled: Some(true),
+        })
+        .unwrap();
+        assert!(p2.contains("\"cmd\":\"driver_recoil_p2\""));
+        assert!(p2.contains("\"enabled\":true"));
+        let toggle = serde_json::to_string(&Request::DriverRecoilP2 { enabled: None }).unwrap();
+        assert!(toggle.contains("\"cmd\":\"driver_recoil_p2\""));
+        assert!(toggle.contains("\"enabled\":null"));
     }
 }

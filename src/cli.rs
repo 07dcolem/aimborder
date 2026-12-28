@@ -153,6 +153,16 @@ enum DriverAction {
         #[arg(value_parser = ["on", "off", "status"])]
         state: String,
     },
+    /// Turn player 2 recoil on or off, or flip it.
+    ///
+    /// This edits `EnableRecoilP2` in `LightgunMono.exe.config`. When the
+    /// normal driver is already running, it is restarted. A stopped driver
+    /// stays stopped. `EnableRecoil` is left unchanged.
+    RecoilP2 {
+        /// `on`, `off`, `toggle`, or `status`.
+        #[arg(value_parser = ["on", "off", "toggle", "status"])]
+        state: String,
+    },
     /// Run calibration. The daemon hides AimBorder's border until it finishes.
     Calibrate,
     /// Remember whether per-game auto-show may start the driver.
@@ -391,6 +401,37 @@ fn driver_command(config: Option<&Path>, action: DriverAction) -> Result<()> {
             }
             _ => Err(Error::new("recoil state must be on, off, or status")),
         },
+        DriverAction::RecoilP2 { state } => {
+            if state == "status" {
+                let loaded = load_settings(config)?;
+                let enabled = driver::read_recoil_p2(&loaded)?;
+                println!("{}", if enabled { "on" } else { "off" });
+                return Ok(());
+            }
+            let enabled = match state.as_str() {
+                "on" => Some(true),
+                "off" => Some(false),
+                "toggle" => None,
+                _ => {
+                    return Err(Error::new(
+                        "recoil-p2 state must be on, off, toggle, or status",
+                    ))
+                }
+            };
+            if let Some(sock) = running_socket()? {
+                return exchange_message(&sock, Request::DriverRecoilP2 { enabled });
+            }
+            let loaded = load_settings(config)?;
+            let update = driver::set_recoil_p2(&loaded, enabled, &|| false)?;
+            if let Some(child) = update.child {
+                drop(child);
+            }
+            println!(
+                "{}",
+                driver::recoil_message(update.enabled, update.restarted)
+            );
+            Ok(())
+        }
         DriverAction::Start => {
             if let Some(sock) = running_socket()? {
                 return exchange_message(&sock, Request::DriverStart);
@@ -474,6 +515,7 @@ fn print_driver(driver: &driver::DriverStatus) {
     println!("driver: {}", driver.state);
     println!("driver_autostart: {}", driver.autostart);
     println!("driver_recoil: {}", recoil_word(driver.recoil));
+    println!("driver_recoil_p2: {}", recoil_word(driver.recoil_p2));
     if !driver.message.is_empty() {
         println!("driver_message: {}", driver.message);
     }
@@ -650,5 +692,27 @@ mod tests {
             "1000",
         ]);
         assert!(result.is_err());
+    }
+
+    fn recoil_p2_state(argv: &[&str]) -> String {
+        let cli = Cli::try_parse_from(argv).unwrap_or_else(|err| panic!("{err}"));
+        match cli.command {
+            Commands::Driver {
+                action: DriverAction::RecoilP2 { state },
+            } => state,
+            _ => panic!("expected driver recoil-p2"),
+        }
+    }
+
+    #[test]
+    fn recoil_p2_command_accepts_on_off_toggle_and_status() {
+        for state in ["on", "off", "toggle", "status"] {
+            assert_eq!(
+                recoil_p2_state(&["aimborder", "driver", "recoil-p2", state]),
+                state
+            );
+        }
+        assert!(Cli::try_parse_from(["aimborder", "driver", "recoil-p2", "maybe"]).is_err());
+        assert!(Cli::try_parse_from(["aimborder", "driver", "recoil", "toggle"]).is_err());
     }
 }

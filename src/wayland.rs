@@ -364,7 +364,16 @@ fn answer_request(
         Request::DriverStart => driver_start(tx, supervisor),
         Request::DriverStop => driver_stop(tx, supervisor),
         Request::DriverCalibrate => driver_calibrate(tx, supervisor),
-        Request::DriverRecoil { enabled } => driver_recoil(tx, supervisor, enabled),
+        Request::DriverRecoil { enabled } => {
+            driver_recoil_apply(tx, supervisor, |settings, busy| {
+                driver::set_recoil(settings, enabled, busy)
+            })
+        }
+        Request::DriverRecoilP2 { enabled } => {
+            driver_recoil_apply(tx, supervisor, |settings, busy| {
+                driver::set_recoil_p2(settings, enabled, busy)
+            })
+        }
         Request::Status => driver_status(tx, supervisor),
         other => forward_client(tx, other),
     }
@@ -395,7 +404,11 @@ fn driver_start(tx: &Sender<DaemonMsg>, supervisor: &Supervisor) -> Response {
     }
 }
 
-fn driver_recoil(tx: &Sender<DaemonMsg>, supervisor: &Supervisor, enabled: bool) -> Response {
+fn driver_recoil_apply(
+    tx: &Sender<DaemonMsg>,
+    supervisor: &Supervisor,
+    set: impl FnOnce(&DriverSettings, &dyn Fn() -> bool) -> Result<driver::RecoilUpdate>,
+) -> Response {
     if supervisor.is_busy() {
         return Response::fail("calibration is in progress");
     }
@@ -403,13 +416,13 @@ fn driver_recoil(tx: &Sender<DaemonMsg>, supervisor: &Supervisor, enabled: bool)
         Ok(settings) => settings,
         Err(err) => return Response::fail(err),
     };
-    match driver::set_recoil(&settings, enabled, &|| supervisor.is_busy()) {
+    match set(&settings, &|| supervisor.is_busy()) {
         Ok(update) => {
             if let Some(child) = update.child {
                 supervisor.track(child);
                 supervisor.note_running();
             }
-            Response::done(driver::recoil_message(enabled, update.restarted))
+            Response::done(driver::recoil_message(update.enabled, update.restarted))
         }
         Err(err) => {
             supervisor.set_error(err.to_string());
@@ -504,6 +517,7 @@ fn driver_status(tx: &Sender<DaemonMsg>, supervisor: &Supervisor) -> Response {
                 autostart: false,
                 message: "driver status is unavailable".into(),
                 recoil: None,
+                recoil_p2: None,
             },
         });
     }

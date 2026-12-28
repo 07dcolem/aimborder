@@ -13,8 +13,9 @@
 //! start time.
 //!
 //! Player 1 recoil is the `EnableRecoil` value in `LightgunMono.exe.config`.
-//! Changing it rewrites that one digit and, when the normal driver is running,
-//! restarts it through the same session launch.
+//! Player 2 recoil is `EnableRecoilP2`. Changing either rewrites that one
+//! digit and, when the normal driver is running, restarts it through the same
+//! session launch. No other key is written.
 
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
@@ -62,6 +63,8 @@ const SYSFS_WALK: usize = 8;
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
 const CONFIG_NAME: &str = "LightgunMono.exe.config";
 const MAX_DRIVER_CONFIG: u64 = 1024 * 1024;
+const ENABLE_RECOIL: &[u8] = b"EnableRecoil";
+const ENABLE_RECOIL_P2: &[u8] = b"EnableRecoilP2";
 
 const PC_STANDARD: &[&str] = &["PCversion", "Standard", "Lightgun"];
 const PC_UBUNTU: &[&str] = &[
@@ -114,6 +117,9 @@ pub struct DriverStatus {
     /// Player 1 `EnableRecoil`. `null` when the driver config cannot be read.
     #[serde(default)]
     pub recoil: Option<bool>,
+    /// Player 2 `EnableRecoilP2`. `null` when the config cannot be read or the key is absent.
+    #[serde(default)]
+    pub recoil_p2: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -208,7 +214,13 @@ pub fn query(settings: &DriverSettings) -> DriverStatus {
 
 pub fn query_live(settings: &DriverSettings, calibrating: bool, last_error: &str) -> DriverStatus {
     let Ok(home) = home_dir() else {
-        return status("unavailable", settings.autostart, "HOME is not set", None);
+        return status(
+            "unavailable",
+            settings.autostart,
+            "HOME is not set",
+            None,
+            None,
+        );
     };
     query_at(
         settings,
@@ -231,25 +243,35 @@ pub fn query_at(
     let autostart = settings.autostart;
     let resolved = locate(settings, home, arch);
     let recoil = resolved.as_ref().ok().and_then(read_recoil_optional);
+    let recoil_p2 = resolved.as_ref().ok().and_then(read_recoil_p2_optional);
     if calibrating {
         let message = if last_error.is_empty() {
             "Calibration is running. Hold the lightgun's D-pad left, then move the cursor to the bottom right."
         } else {
             last_error
         };
-        return status("calibrating", autostart, message, recoil);
+        return status("calibrating", autostart, message, recoil, recoil_p2);
     }
     let resolved = match resolved {
         Ok(resolved) => resolved,
-        Err(err) => return status("unavailable", autostart, &public_locate_message(&err), None),
+        Err(err) => {
+            return status(
+                "unavailable",
+                autostart,
+                &public_locate_message(&err),
+                None,
+                None,
+            );
+        }
     };
     match matches_under(proc_root, &resolved, fsutil::current_uid()) {
-        Ok(found) => describe_found(&found, autostart, last_error, recoil),
+        Ok(found) => describe_found(&found, autostart, last_error, recoil, recoil_p2),
         Err(err) => status(
             "unavailable",
             autostart,
             &format!("could not check the lightgun driver: {err}"),
             recoil,
+            recoil_p2,
         ),
     }
 }
@@ -259,6 +281,7 @@ fn describe_found(
     autostart: bool,
     last_error: &str,
     recoil: Option<bool>,
+    recoil_p2: Option<bool>,
 ) -> DriverStatus {
     if found.iter().any(|item| item.mode == DriverMode::Calibrate) {
         return status(
@@ -266,15 +289,22 @@ fn describe_found(
             autostart,
             "Calibration is running. Hold the lightgun's D-pad left, then move the cursor to the bottom right.",
             recoil,
+            recoil_p2,
         );
     }
     if found.iter().any(|item| item.mode == DriverMode::Normal) {
-        return status("running", autostart, "", recoil);
+        return status("running", autostart, "", recoil, recoil_p2);
     }
     if let Err(err) = mono_ready() {
-        return status("unavailable", autostart, &err.to_string(), recoil);
+        return status(
+            "unavailable",
+            autostart,
+            &err.to_string(),
+            recoil,
+            recoil_p2,
+        );
     }
-    status("stopped", autostart, last_error, recoil)
+    status("stopped", autostart, last_error, recoil, recoil_p2)
 }
 
 fn public_locate_message(err: &Error) -> String {
@@ -286,12 +316,19 @@ fn public_locate_message(err: &Error) -> String {
     }
 }
 
-fn status(state: &str, autostart: bool, message: &str, recoil: Option<bool>) -> DriverStatus {
+fn status(
+    state: &str,
+    autostart: bool,
+    message: &str,
+    recoil: Option<bool>,
+    recoil_p2: Option<bool>,
+) -> DriverStatus {
     DriverStatus {
         state: state.to_string(),
         autostart,
         message: plain(message),
         recoil,
+        recoil_p2,
     }
 }
 
@@ -1621,12 +1658,18 @@ pub fn stop_driver_at(
     Ok("driver stopped".to_string())
 }
 
-/// Result of a player 1 recoil edit.
+/// Result of a recoil edit. `enabled` is the digit that was written.
 #[derive(Debug)]
 pub struct RecoilUpdate {
     pub enabled: bool,
     pub restarted: bool,
     pub child: Option<Child>,
+}
+
+struct RecoilWrite {
+    key: &'static [u8],
+    /// `None` flips the current digit. `Some` writes that digit.
+    requested: Option<bool>,
 }
 
 pub fn recoil_message(enabled: bool, restarted: bool) -> String {
@@ -1643,6 +1686,14 @@ pub fn read_recoil(settings: &DriverSettings) -> Result<bool> {
     let home = home_dir()?;
     let resolved = locate(settings, &home, host_arch())?;
     read_recoil_required(&resolved)
+}
+
+/// Read player 2 `EnableRecoilP2`. Errors when the driver or config is unusable,
+/// or when that key is absent.
+pub fn read_recoil_p2(settings: &DriverSettings) -> Result<bool> {
+    let home = home_dir()?;
+    let resolved = locate(settings, &home, host_arch())?;
+    read_recoil_key(&resolved, ENABLE_RECOIL_P2)
 }
 
 /// Set player 1 `EnableRecoil` to `1` or `0`.
@@ -1677,6 +1728,77 @@ pub fn set_recoil_at(
     enabled: bool,
     busy: &dyn Fn() -> bool,
 ) -> Result<RecoilUpdate> {
+    set_recoil_key_at(
+        settings,
+        home,
+        arch,
+        proc_root,
+        runtime,
+        RecoilWrite {
+            key: ENABLE_RECOIL,
+            requested: Some(enabled),
+        },
+        busy,
+    )
+}
+
+/// Set player 2 `EnableRecoilP2` to `1` or `0`, or flip it.
+///
+/// `enabled` of `None` reads the current digit under the driver lock and
+/// writes the opposite. The caller does not hold the lock; this function
+/// takes it. A normal driver that is already running is stopped and started
+/// again. A stopped driver stays stopped. Calibration is left untouched.
+/// `EnableRecoil` and every other key stay as they are.
+pub fn set_recoil_p2(
+    settings: &DriverSettings,
+    enabled: Option<bool>,
+    busy: &dyn Fn() -> bool,
+) -> Result<RecoilUpdate> {
+    let home = home_dir()?;
+    let runtime = crate::paths::runtime_dir()?;
+    set_recoil_p2_at(
+        settings,
+        &home,
+        host_arch(),
+        Path::new(PROC_ROOT),
+        &runtime,
+        enabled,
+        busy,
+    )
+}
+
+pub fn set_recoil_p2_at(
+    settings: &DriverSettings,
+    home: &Path,
+    arch: HostArch,
+    proc_root: &Path,
+    runtime: &Path,
+    enabled: Option<bool>,
+    busy: &dyn Fn() -> bool,
+) -> Result<RecoilUpdate> {
+    set_recoil_key_at(
+        settings,
+        home,
+        arch,
+        proc_root,
+        runtime,
+        RecoilWrite {
+            key: ENABLE_RECOIL_P2,
+            requested: enabled,
+        },
+        busy,
+    )
+}
+
+fn set_recoil_key_at(
+    settings: &DriverSettings,
+    home: &Path,
+    arch: HostArch,
+    proc_root: &Path,
+    runtime: &Path,
+    edit: RecoilWrite,
+    busy: &dyn Fn() -> bool,
+) -> Result<RecoilUpdate> {
     let _lock = acquire_lock_in(runtime)?;
     if busy() {
         return Err(Error::new("calibration is in progress"));
@@ -1690,7 +1812,13 @@ pub fn set_recoil_at(
         .into_iter()
         .filter(|item| item.mode == DriverMode::Normal)
         .collect();
-    write_recoil(&resolved, enabled)?;
+    // Toggle reads the live digit only after the lock is held, then the same
+    // writer publishes that one byte.
+    let enabled = match edit.requested {
+        Some(value) => value,
+        None => !read_recoil_key(&resolved, edit.key)?,
+    };
+    write_recoil_key(&resolved, edit.key, enabled)?;
     if running.is_empty() {
         return Ok(RecoilUpdate {
             enabled,
@@ -1728,19 +1856,27 @@ pub fn set_recoil_at(
 }
 
 fn read_recoil_optional(resolved: &ResolvedDriver) -> Option<bool> {
-    read_recoil_required(resolved).ok()
+    read_recoil_key(resolved, ENABLE_RECOIL).ok()
+}
+
+fn read_recoil_p2_optional(resolved: &ResolvedDriver) -> Option<bool> {
+    read_recoil_key(resolved, ENABLE_RECOIL_P2).ok()
 }
 
 fn read_recoil_required(resolved: &ResolvedDriver) -> Result<bool> {
+    read_recoil_key(resolved, ENABLE_RECOIL)
+}
+
+fn read_recoil_key(resolved: &ResolvedDriver, key: &[u8]) -> Result<bool> {
     let config = open_config(resolved)?;
-    recoil_bool(&config.bytes)
+    recoil_value(&config.bytes, key)
 }
 
 /// Caller holds the driver lock.
-fn write_recoil(resolved: &ResolvedDriver, enabled: bool) -> Result<()> {
+fn write_recoil_key(resolved: &ResolvedDriver, key: &[u8], enabled: bool) -> Result<()> {
     let dir = open_driver_dir(resolved)?;
     let current = read_config_at(&dir)?;
-    let next = rewrite_recoil(&current.bytes, enabled)?;
+    let next = rewrite_recoil_key(&current.bytes, key, enabled)?;
     if next == current.bytes {
         return Ok(());
     }
@@ -1991,35 +2127,36 @@ enum RecoilClass {
     Missing,
 }
 
-fn recoil_bool(bytes: &[u8]) -> Result<bool> {
-    match classify_recoil(bytes) {
+fn recoil_value(bytes: &[u8], key: &[u8]) -> Result<bool> {
+    match classify_recoil_key(bytes, key) {
         RecoilClass::Digit { enabled, .. } => Ok(enabled),
-        RecoilClass::Bad => Err(Error::new(
-            "EnableRecoil must be 0 or 1 in LightgunMono.exe.config",
-        )),
-        RecoilClass::Missing => Err(Error::new(
-            "EnableRecoil was not found in LightgunMono.exe.config",
-        )),
+        RecoilClass::Bad => Err(recoil_key_problem(key, false)),
+        RecoilClass::Missing => Err(recoil_key_problem(key, true)),
     }
 }
 
-fn rewrite_recoil(bytes: &[u8], enabled: bool) -> Result<Vec<u8>> {
-    match classify_recoil(bytes) {
+fn rewrite_recoil_key(bytes: &[u8], key: &[u8], enabled: bool) -> Result<Vec<u8>> {
+    match classify_recoil_key(bytes, key) {
         RecoilClass::Digit { at, .. } => {
             let mut out = bytes.to_vec();
             out[at] = if enabled { b'1' } else { b'0' };
             Ok(out)
         }
-        RecoilClass::Bad => Err(Error::new(
-            "EnableRecoil must be 0 or 1 in LightgunMono.exe.config",
-        )),
-        RecoilClass::Missing => Err(Error::new(
-            "EnableRecoil was not found in LightgunMono.exe.config",
-        )),
+        RecoilClass::Bad => Err(recoil_key_problem(key, false)),
+        RecoilClass::Missing => Err(recoil_key_problem(key, true)),
     }
 }
 
-fn classify_recoil(bytes: &[u8]) -> RecoilClass {
+fn recoil_key_problem(key: &[u8], missing: bool) -> Error {
+    let name = std::str::from_utf8(key).unwrap_or("recoil key");
+    if missing {
+        Error::new(format!("{name} was not found in {CONFIG_NAME}"))
+    } else {
+        Error::new(format!("{name} must be 0 or 1 in {CONFIG_NAME}"))
+    }
+}
+
+fn classify_recoil_key(bytes: &[u8], key: &[u8]) -> RecoilClass {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i..].starts_with(b"<!--") {
@@ -2038,7 +2175,7 @@ fn classify_recoil(bytes: &[u8]) -> RecoilClass {
             i = skip_markup(bytes, i);
             continue;
         }
-        let (next_i, hit) = inspect_add(bytes, i);
+        let (next_i, hit) = inspect_add(bytes, i, key);
         if let Some(class) = hit {
             return class;
         }
@@ -2047,7 +2184,7 @@ fn classify_recoil(bytes: &[u8]) -> RecoilClass {
     RecoilClass::Missing
 }
 
-fn inspect_add(bytes: &[u8], start: usize) -> (usize, Option<RecoilClass>) {
+fn inspect_add(bytes: &[u8], start: usize, key: &[u8]) -> (usize, Option<RecoilClass>) {
     let mut i = start + 1;
     let Some((name, next)) = take_name(bytes, i) else {
         return (skip_markup(bytes, start), None);
@@ -2106,7 +2243,7 @@ fn inspect_add(bytes: &[u8], start: usize) -> (usize, Option<RecoilClass>) {
                 i += 1;
                 if attr == b"key" && !saw_key {
                     saw_key = true;
-                    key_match = value == b"EnableRecoil";
+                    key_match = value == key;
                 } else if attr == b"value" && !saw_value {
                     saw_value = true;
                     if value.len() == 1 && matches!(value[0], b'0' | b'1') {
@@ -3229,17 +3366,34 @@ mod tests {
                 &|| false,
             )
         }
+
+        fn set_p2(&self, enabled: Option<bool>) -> Result<RecoilUpdate> {
+            set_recoil_p2_at(
+                &self.settings(),
+                &self.home,
+                HostArch::X86_64,
+                &self.proc_root,
+                &self.runtime,
+                enabled,
+                &|| false,
+            )
+        }
     }
 
     fn sample_config(p1: char) -> Vec<u8> {
+        sample_config_players(p1, '0')
+    }
+
+    fn sample_config_players(p1: char, p2: char) -> Vec<u8> {
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
         let text = format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
              <configuration>\r\n\
              \t<appSettings>\r\n\
              \t\t<!-- <add key=\"EnableRecoil\" value=\"0\" /> -->\r\n\
+             \t\t<!-- <add key=\"EnableRecoilP2\" value=\"1\" /> -->\r\n\
              \t\t<add key=\"EnableRecoil\" value=\"{p1}\" />\r\n\
-             \t\t<add key=\"EnableRecoilP2\" value=\"0\" />\r\n\
+             \t\t<add key=\"EnableRecoilP2\" value=\"{p2}\" />\r\n\
              \t\t<add key=\"IAgreeRecoilTermsInLicense\" value=\"1\" />\r\n\
              \t\t<add key=\"RecoilTrigger\" value=\"1\" />\r\n\
              \t\t<add key=\"RecoilStrength\" value=\"5\" />\r\n\
@@ -3262,16 +3416,19 @@ mod tests {
     #[test]
     fn reads_enable_recoil_as_bool_or_none() {
         assert_eq!(
-            recoil_bool(br#"<add key="EnableRecoil" value="1" />"#).ok(),
+            recoil_value(br#"<add key="EnableRecoil" value="1" />"#, ENABLE_RECOIL).ok(),
             Some(true)
         );
         assert_eq!(
-            recoil_bool(br#"<add key="EnableRecoil" value="0" />"#).ok(),
+            recoil_value(br#"<add key="EnableRecoil" value="0" />"#, ENABLE_RECOIL).ok(),
             Some(false)
         );
-        assert_eq!(recoil_bool(br#"<add key="Other" value="1" />"#).ok(), None);
         assert_eq!(
-            recoil_bool(br#"<add key="EnableRecoilP2" value="1" />"#).ok(),
+            recoil_value(br#"<add key="Other" value="1" />"#, ENABLE_RECOIL).ok(),
+            None
+        );
+        assert_eq!(
+            recoil_value(br#"<add key="EnableRecoilP2" value="1" />"#, ENABLE_RECOIL).ok(),
             None
         );
 
@@ -3331,13 +3488,33 @@ mod tests {
 
     #[test]
     fn rewrite_recoil_keeps_quote_style_and_attribute_order() {
-        let swapped = rewrite_recoil(br#"<add value="0" key="EnableRecoil"/>"#, true).unwrap();
+        let swapped = rewrite_recoil_key(
+            br#"<add value="0" key="EnableRecoil"/>"#,
+            ENABLE_RECOIL,
+            true,
+        )
+        .unwrap();
         assert_eq!(swapped, br#"<add value="1" key="EnableRecoil"/>"#);
-        let quoted = rewrite_recoil(br#"<add key='EnableRecoil' value='1'/>"#, false).unwrap();
+        let quoted = rewrite_recoil_key(
+            br#"<add key='EnableRecoil' value='1'/>"#,
+            ENABLE_RECOIL,
+            false,
+        )
+        .unwrap();
         assert_eq!(quoted, br#"<add key='EnableRecoil' value='0'/>"#);
-        let err = rewrite_recoil(br#"<add key="EnableRecoil" value="true"/>"#, false).unwrap_err();
+        let err = rewrite_recoil_key(
+            br#"<add key="EnableRecoil" value="true"/>"#,
+            ENABLE_RECOIL,
+            false,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("0 or 1"), "{err}");
-        let err = rewrite_recoil(br#"<add key="EnableRecoilP2" value="1"/>"#, true).unwrap_err();
+        let err = rewrite_recoil_key(
+            br#"<add key="EnableRecoilP2" value="1"/>"#,
+            ENABLE_RECOIL,
+            true,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("not found"), "{err}");
     }
 
@@ -3424,9 +3601,11 @@ mod tests {
                 autostart: false,
                 message: String::new(),
                 recoil,
+                recoil_p2: None,
             };
             let value = serde_json::to_value(&status).unwrap();
             assert_eq!(value["recoil"], expected);
+            assert_eq!(value["recoil_p2"], serde_json::Value::Null);
             let back: DriverStatus = serde_json::from_value(value).unwrap();
             assert_eq!(back, status);
         }
@@ -3437,5 +3616,184 @@ mod tests {
         });
         let back: DriverStatus = serde_json::from_value(old).unwrap();
         assert_eq!(back.recoil, None);
+        assert_eq!(back.recoil_p2, None);
+    }
+
+    #[test]
+    fn reads_enable_recoil_p2_without_changing_player_1() {
+        assert_eq!(
+            recoil_value(
+                br#"<add key="EnableRecoilP2" value="1" />"#,
+                ENABLE_RECOIL_P2
+            )
+            .ok(),
+            Some(true)
+        );
+        assert_eq!(
+            recoil_value(
+                br#"<add key="EnableRecoilP2" value="0" />"#,
+                ENABLE_RECOIL_P2
+            )
+            .ok(),
+            Some(false)
+        );
+        assert_eq!(
+            recoil_value(br#"<add key="EnableRecoil" value="1" />"#, ENABLE_RECOIL_P2).ok(),
+            None
+        );
+        let commented = b"<!-- <add key=\"EnableRecoilP2\" value=\"1\" /> -->\n\
+                          <add key=\"EnableRecoil\" value=\"0\" />\n\
+                          <add key=\"EnableRecoilP2\" value=\"0\" />";
+        assert_eq!(recoil_value(commented, ENABLE_RECOIL_P2).ok(), Some(false));
+        assert_eq!(recoil_value(commented, ENABLE_RECOIL).ok(), Some(false));
+
+        let setup = RecoilSetup::new();
+        assert_eq!(setup.query().recoil_p2, None);
+        fs::write(setup.config_path(), sample_config_players('1', '0')).unwrap();
+        assert_eq!(setup.query().recoil, Some(true));
+        assert_eq!(setup.query().recoil_p2, Some(false));
+        fs::write(setup.config_path(), sample_config_players('0', '1')).unwrap();
+        assert_eq!(setup.query().recoil, Some(false));
+        assert_eq!(setup.query().recoil_p2, Some(true));
+        fs::write(
+            setup.config_path(),
+            br#"<add key="EnableRecoil" value="1" />"#,
+        )
+        .unwrap();
+        assert_eq!(setup.query().recoil, Some(true));
+        assert_eq!(setup.query().recoil_p2, None);
+        fs::write(setup.config_path(), b"not xml").unwrap();
+        assert_eq!(setup.query().recoil, None);
+        assert_eq!(setup.query().recoil_p2, None);
+        fs::remove_file(setup.config_path()).unwrap();
+        assert_eq!(setup.query().recoil_p2, None);
+    }
+
+    #[test]
+    fn recoil_p2_edit_changes_only_the_p2_digit() {
+        let setup = RecoilSetup::new();
+        let original = sample_config_players('1', '0');
+        let path = setup.config_path();
+        fs::write(&path, &original).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let updated = setup.set_p2(Some(true)).unwrap();
+        assert!(updated.enabled);
+        assert!(!updated.restarted);
+        let turned_on = fs::read(&path).unwrap();
+        let diffs = digit_diffs(&original, &turned_on);
+        assert_eq!(diffs.len(), 1, "{diffs:?}");
+        assert_eq!(diffs[0].1, b'0');
+        assert_eq!(diffs[0].2, b'1');
+        let text = String::from_utf8(turned_on.clone()).unwrap();
+        assert!(text.contains("<!-- <add key=\"EnableRecoilP2\" value=\"1\" /> -->"));
+        assert!(text.contains("key=\"EnableRecoil\" value=\"1\""));
+        assert!(text.contains("key=\"EnableRecoilP2\" value=\"1\""));
+        assert!(text.contains("IAgreeRecoilTermsInLicense\" value=\"1\""));
+        assert!(text.contains("RecoilTrigger\" value=\"1\""));
+        assert!(text.contains("RecoilStrength\" value=\"5\""));
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let toggled = setup.set_p2(None).unwrap();
+        assert!(!toggled.enabled);
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let quoted = rewrite_recoil_key(
+            br#"<add value="0" key="EnableRecoilP2"/>"#,
+            ENABLE_RECOIL_P2,
+            true,
+        )
+        .unwrap();
+        assert_eq!(quoted, br#"<add value="1" key="EnableRecoilP2"/>"#);
+        let both = br#"<add key="EnableRecoil" value="0"/><add key="EnableRecoilP2" value="0"/>"#;
+        let only_p2 = rewrite_recoil_key(both, ENABLE_RECOIL_P2, true).unwrap();
+        assert_eq!(
+            only_p2,
+            br#"<add key="EnableRecoil" value="0"/><add key="EnableRecoilP2" value="1"/>"#
+        );
+        let err = rewrite_recoil_key(
+            br#"<add key="EnableRecoil" value="1"/>"#,
+            ENABLE_RECOIL_P2,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("EnableRecoilP2"), "{err}");
+        assert!(err.to_string().contains("not found"), "{err}");
+
+        for entry in fs::read_dir(&setup.driver).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".aimborder-recoil-"),
+                "{}",
+                name.to_string_lossy()
+            );
+        }
+    }
+
+    #[test]
+    fn recoil_p2_missing_or_bad_value_is_left_alone() {
+        let setup = RecoilSetup::new();
+        let original = b"<add key=\"EnableRecoil\" value=\"1\" />".to_vec();
+        fs::write(setup.config_path(), &original).unwrap();
+        let err = setup.set_p2(Some(true)).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert_eq!(fs::read(setup.config_path()).unwrap(), original);
+        let err = setup.set_p2(None).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert_eq!(fs::read(setup.config_path()).unwrap(), original);
+
+        let bad = b"<add key=\"EnableRecoil\" value=\"0\" /><add key=\"EnableRecoilP2\" value=\"true\" />";
+        fs::write(setup.config_path(), bad).unwrap();
+        assert_eq!(setup.query().recoil, Some(false));
+        assert_eq!(setup.query().recoil_p2, None);
+        let err = setup.set_p2(Some(false)).unwrap_err();
+        assert!(err.to_string().contains("0 or 1"), "{err}");
+        assert_eq!(fs::read(setup.config_path()).unwrap(), bad);
+    }
+
+    #[test]
+    fn recoil_p2_write_refuses_symlink() {
+        let setup = RecoilSetup::new();
+        let original = sample_config_players('1', '0');
+        let outside = setup._tmp.path().join("outside.config");
+        fs::write(&outside, &original).unwrap();
+        std::os::unix::fs::symlink(&outside, setup.config_path()).unwrap();
+        let err = setup.set_p2(Some(true)).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read(&outside).unwrap(), original);
+        assert!(fs::symlink_metadata(setup.config_path())
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn driver_status_json_serializes_recoil_p2() {
+        let status = DriverStatus {
+            state: "running".into(),
+            autostart: true,
+            message: String::new(),
+            recoil: Some(false),
+            recoil_p2: Some(true),
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["recoil"], serde_json::Value::Bool(false));
+        assert_eq!(value["recoil_p2"], serde_json::Value::Bool(true));
+        assert!(value.get("recoil").is_some());
+        let back: DriverStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(back, status);
+
+        let legacy = serde_json::json!({
+            "state": "stopped",
+            "autostart": false,
+            "message": "",
+            "recoil": true
+        });
+        let back: DriverStatus = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back.recoil, Some(true));
+        assert_eq!(back.recoil_p2, None);
     }
 }

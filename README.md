@@ -1,6 +1,6 @@
 # AimBorder
 
-AimBorder 0.3.0 draws a click-through screen border for the [Sinden Lightgun](https://www.sindenlightgun.com/) on Linux. The gun's camera reads a white frame around the picture. On Wayland that frame has to sit above the game, including a fullscreen XWayland window, and it has to ignore the pointer so a trigger pull still reaches the game.
+AimBorder 0.3.1 draws a click-through screen border for the [Sinden Lightgun](https://www.sindenlightgun.com/) on Linux. The gun's camera reads a white frame around the picture. On Wayland that frame has to sit above the game, including a fullscreen XWayland window, and it has to ignore the pointer so a trigger pull still reaches the game. One screen-wide border serves both guns: each camera reads the same frame, and AimBorder does not draw a second border.
 
 This is the setup people hit with Hyprland and [Omarchy](https://omarchy.org/), Wine, Proton, and GE-Proton, whether the game was started from Heroic Games Launcher or from Steam. Unity titles such as House of the Dead Remake and House of the Dead 2: Remake are the usual case: the Windows build runs under XWayland, the gun is an absolute mouse, and the camera still needs the border. AimBorder is that border. It is a `wlr-layer-shell` overlay. It does not include the Sinden driver, firmware, or artwork.
 
@@ -127,6 +127,7 @@ aimborder set [--primary-color HEX] [--primary-width PCT]
 aimborder status [--json]
 aimborder driver start|stop|status|calibrate
 aimborder driver recoil on|off|status
+aimborder driver recoil-p2 on|off|toggle|status
 aimborder driver autostart on|off
 aimborder marker set --monitor NAME --x X --y Y --width W --height H --pid PID
 aimborder marker clear --monitor NAME
@@ -152,10 +153,10 @@ Plain `aimborder status` prints:
 running, visible, aspect, preset, profile, monitor
 primary_color, primary_width, outer_enabled, outer_color, outer_width
 image_path, auto_enabled, auto_matched, presets, profiles
-driver, driver_autostart, driver_recoil, driver_message
+driver, driver_autostart, driver_recoil, driver_recoil_p2, driver_message
 ```
 
-`driver` is `stopped`, `running`, `calibrating`, or `unavailable`. `driver_recoil` is `on`, `off`, or `unknown`.
+`driver` is `stopped`, `running`, `calibrating`, or `unavailable`. `driver_recoil` and `driver_recoil_p2` are `on`, `off`, or `unknown`.
 
 ## Configuration
 
@@ -280,11 +281,13 @@ The driver stays running across an AimBorder daemon restart. After a restart, Ai
 
 The log is `$XDG_STATE_HOME/aimborder/driver.log`, or `~/.local/state/aimborder/driver.log` when that variable is unset. On start, a log larger than 2 MiB is moved to `driver.log.1`.
 
-`aimborder driver status` is read-only. `state` in the status JSON is `stopped`, `running`, `calibrating`, or `unavailable`. `recoil` is `true`, `false`, or `null`. Plain `aimborder status` prints that as `driver_recoil: on`, `off`, or `unknown`.
+`aimborder driver status` is read-only. `state` in the status JSON is `stopped`, `running`, `calibrating`, or `unavailable`. `recoil` and `recoil_p2` are `true`, `false`, or `null`. Plain `aimborder status` prints those as `driver_recoil` and `driver_recoil_p2`: `on`, `off`, or `unknown`.
 
 ### Recoil
 
 `aimborder driver recoil on` and `off` set player 1 `EnableRecoil` in `LightgunMono.exe.config` to `1` or `0`. Only that value changes. `EnableRecoilP2` and the other recoil settings stay as they are, and the rest of the file stays byte for byte. A symlink is left untouched. When the normal driver is already running, AimBorder restarts it so the change takes effect. A stopped driver stays stopped. `aimborder driver recoil status` prints `on` or `off`. This command does not start the daemon. When the daemon is already running, the change goes through it, and a calibration in progress is left alone.
+
+`aimborder driver recoil-p2 on`, `off`, and `toggle` do the same for player 2 `EnableRecoilP2`. `toggle` flips that one digit. `status` prints `on` or `off`. Player 1 `EnableRecoil` stays as it is. A missing `EnableRecoilP2` is left missing, and `aimborder status --json` reports `driver.recoil_p2` as `null`. The same restart rule applies: a running normal driver is restarted, a stopped driver stays stopped, and calibration is left alone.
 
 ### Calibration
 
@@ -437,14 +440,14 @@ Presets are the six built-in color and width combinations. Profiles are named bl
 
 - One process, one driver folder. Two installed releases under `~/Games` are an error until you set `[driver] path`.
 - One serial port is claimed, the lowest matching `ttyACM` index.
-- Player 1 `EnableRecoil` is the only recoil key AimBorder edits.
+- AimBorder edits only player 1 `EnableRecoil` and player 2 `EnableRecoilP2`, and only from `aimborder driver recoil` and `aimborder driver recoil-p2`.
 - The driver is not stopped when a game closes.
 - Fullscreen is Hyprland-only, one window, and it is not undone on hide.
 - The edge-resize guard is Hyprland-only. It restores the value only when the live setting is still off and the instance signature matches.
 - The icon hole is Hyprland-only, and only while a live marker file exists and the pointer is within 64 logical pixels.
 - Custom PNG files are capped at 32 MiB on disk, 16384 pixels on a side, and 256 MiB decoded.
 - `aimborder set --save` rewrites `config.toml` without the comments from `config init`.
-- AimBorder does not edit Hyprland, Omarchy, Wine, or the game's files, except player 1 `EnableRecoil` when you run `aimborder driver recoil`.
+- AimBorder does not edit Hyprland, Omarchy, Wine, or the game's files, except `EnableRecoil` and `EnableRecoilP2` when you run the recoil commands.
 
 ## Related projects
 

@@ -242,7 +242,8 @@ impl Session {
             Request::DriverStart
             | Request::DriverStop
             | Request::DriverCalibrate
-            | Request::DriverRecoil { .. } => {
+            | Request::DriverRecoil { .. }
+            | Request::DriverRecoilP2 { .. } => {
                 self.fail("the daemon did not handle the driver command")
             }
         }
