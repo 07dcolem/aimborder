@@ -54,7 +54,7 @@ const LOCK_TRIES: u32 = 20;
 const LOCK_PAUSE: Duration = Duration::from_millis(20);
 const PREPARE_LIMIT: Duration = Duration::from_secs(3);
 const SINDEN_VENDOR: u16 = 0x16c0;
-const SINDEN_PRODUCT: u16 = 0x0f38;
+const SINDEN_PRODUCTS: &[u16] = &[0x0f38, 0x0f39, 0x0f01, 0x0f02];
 const DRIVER_LOG: &str = "driver.log";
 const DRIVER_LOG_PREV: &str = "driver.log.1";
 const DRIVER_LOG_MAX: u64 = 2 * 1024 * 1024;
@@ -1177,7 +1177,7 @@ fn current_sinden_port() -> Option<PathBuf> {
     let names = find_sinden_ttys(class);
     if names.is_empty() {
         warn!(
-            "no Sinden lightgun on a ttyACM device (USB 16c0:0f38); starting the driver without claiming a controlling terminal"
+            "no Sinden lightgun on a ttyACM device (USB 16c0:0f38/0f39/0f01/0f02); starting the driver without claiming a controlling terminal"
         );
         return None;
     }
@@ -1296,7 +1296,14 @@ fn ids_are_sinden(dir: &Path) -> bool {
     let Some(product) = read_text(&dir.join("idProduct"), 16) else {
         return false;
     };
-    parse_hex_id(&vendor) == Some(SINDEN_VENDOR) && parse_hex_id(&product) == Some(SINDEN_PRODUCT)
+    match (parse_hex_id(&vendor), parse_hex_id(&product)) {
+        (Some(vendor), Some(product)) => is_sinden_ids(vendor, product),
+        _ => false,
+    }
+}
+
+fn is_sinden_ids(vendor: u16, product: u16) -> bool {
+    vendor == SINDEN_VENDOR && SINDEN_PRODUCTS.contains(&product)
 }
 
 fn uevent_is_sinden(path: &Path) -> bool {
@@ -1310,8 +1317,10 @@ fn uevent_is_sinden(path: &Path) -> bool {
         let mut parts = rest.split('/');
         let vendor = parts.next().unwrap_or("");
         let product = parts.next().unwrap_or("");
-        return parse_hex_id(vendor) == Some(SINDEN_VENDOR)
-            && parse_hex_id(product) == Some(SINDEN_PRODUCT);
+        let (Some(vendor), Some(product)) = (parse_hex_id(vendor), parse_hex_id(product)) else {
+            return false;
+        };
+        return is_sinden_ids(vendor, product);
     }
     false
 }
@@ -3006,7 +3015,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let class = tmp.path().join("class/tty");
         write_ids(&class.join("ttyACM2/device"), "16c0\n", "0f38\n");
-        write_ids(&class.join("ttyACM0/device"), "16c0\n", "0f01\n");
+        write_ids(&class.join("ttyACM0/device"), "16c0\n", "9999\n");
         write_ids(&class.join("ttyUSB0/device"), "16c0\n", "0f38\n");
 
         let uevent = class.join("ttyACM4/device");
@@ -3038,10 +3047,54 @@ mod tests {
         let class = tmp.path().join("class/tty");
         fs::create_dir_all(&class).unwrap();
         assert!(find_sinden_ttys(&class).is_empty());
-        write_ids(&class.join("ttyACM0/device"), "16c0\n", "0f01\n");
+        write_ids(&class.join("ttyACM0/device"), "16c0\n", "9999\n");
         write_ids(&class.join("ttyACM3/device"), "1234\n", "0f38\n");
         fs::create_dir_all(class.join("ttyACM9/device")).unwrap();
         assert!(find_sinden_ttys(&class).is_empty());
+    }
+
+    #[test]
+    fn sinden_tty_matches_every_sinden_product_from_ids_and_uevent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let class = tmp.path().join("class/tty");
+        let products = ["0f38", "0f39", "0f01", "0f02"];
+        for (index, product) in products.iter().enumerate() {
+            write_ids(
+                &class.join(format!("ttyACM{index}/device")),
+                "16c0\n",
+                &format!("{product}\n"),
+            );
+            let uevent = class.join(format!("ttyACM{}/device", index + 4));
+            fs::create_dir_all(&uevent).unwrap();
+            fs::write(
+                uevent.join("uevent"),
+                format!("DEVTYPE=usb_interface\nPRODUCT=16c0/{product}/100\n"),
+            )
+            .unwrap();
+        }
+        write_ids(&class.join("ttyACM8/device"), "16c0\n", "9999\n");
+        write_ids(&class.join("ttyACM9/device"), "1234\n", "0f38\n");
+        let bad_product = class.join("ttyACM10/device");
+        fs::create_dir_all(&bad_product).unwrap();
+        fs::write(
+            bad_product.join("uevent"),
+            "DEVTYPE=usb_interface\nPRODUCT=16c0/9999/100\n",
+        )
+        .unwrap();
+        let bad_vendor = class.join("ttyACM11/device");
+        fs::create_dir_all(&bad_vendor).unwrap();
+        fs::write(
+            bad_vendor.join("uevent"),
+            "DEVTYPE=usb_interface\nPRODUCT=1234/0f39/100\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            find_sinden_ttys(&class),
+            (0..8)
+                .map(|index| format!("ttyACM{index}"))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
