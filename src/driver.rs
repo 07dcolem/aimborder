@@ -2747,9 +2747,9 @@ mod tests {
 
     #[test]
     fn tilde_and_relative_paths() {
-        let home = Path::new("/home/dylan");
+        let home = Path::new("/home/player");
         let expanded = expand_driver_path("~/Games/Lightgun", home).unwrap();
-        assert_eq!(expanded, PathBuf::from("/home/dylan/Games/Lightgun"));
+        assert_eq!(expanded, PathBuf::from("/home/player/Games/Lightgun"));
         assert!(expand_driver_path("~other/Lightgun", home).is_err());
         assert!(expand_driver_path("Games/Lightgun", home).is_err());
     }
