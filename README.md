@@ -773,7 +773,7 @@ This is the Windows game the Proton notes above were tested with: THE HOUSE OF T
 
 The authoritative source for this title is [HOTD2 2P Lightgun](https://github.com/07dcolem/hotd2-remake-2p-lightgun). Follow that repository for menus, `MenuGuard`, controller assignment, and the mod's own config. AimBorder does not include the mod or [BepInEx](https://github.com/BepInEx/BepInEx).
 
-House of the Dead Remake (the earlier remake, not THE HOUSE OF THE DEAD 2: Remake) is a different game. Its usual notes are on the [Sinden wiki page for that title](https://www.sindenwiki.org/wiki/The_House_of_the_Dead_Remake). Do not copy that plugin into the House of the Dead 2 folder. [HOTD2 Remake Lightgun Fix](https://github.com/Disc0-LightgunMad/HOTD2-Remake-Lightgun-Fix) by Disc0-LightgunMad is a separate aiming mod.
+House of the Dead Remake (the earlier remake, not THE HOUSE OF THE DEAD 2: Remake) is a different game. Its usual notes are on the [Sinden wiki page for that title](https://www.sindenwiki.org/wiki/The_House_of_the_Dead_Remake). Do not copy that plugin into the House of the Dead 2 folder.
 
 **One player.** Install BepInEx 5 for 64-bit Windows into the game folder, then HOTD2 2P Lightgun. Follow those projects' own install steps. Run `lightgun-relmouse mode relmouse` before the game. The mod's `Auto` mode uses the mouse when no gamepad is resolved, and `OnePlayerMouse` forces Player 1 onto the cursor.
 
