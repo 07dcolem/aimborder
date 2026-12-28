@@ -1,18 +1,26 @@
 # <img src="assets/logo.svg" width="40" height="40" align="top" alt=""> AimBorder
 
-AimBorder 0.3.2 draws a click-through white border on a Linux Wayland desktop so a camera lightgun can see the edges of the picture. A [Sinden Lightgun](https://www.sindenlightgun.com/) aims by reading that frame. On Hyprland, including [Omarchy](https://omarchy.org/), a fullscreen Proton or Wine game covers an ordinary window, so the border has to be a `wlr-layer-shell` overlay that stays above the game and ignores the pointer.
+AimBorder 0.3.2 draws one click-through lightgun border on a Linux Wayland desktop so a camera lightgun can see the edges of the picture. A [Sinden Lightgun](https://www.sindenlightgun.com/) aims by reading that frame. On Hyprland, including [Omarchy](https://omarchy.org/), a fullscreen game covers an ordinary window, so the border has to be a `wlr-layer-shell` overlay that stays above the game and ignores the pointer.
 
 <img src="assets/banner.png" width="800" alt="AimBorder banner: a white lightgun tracking border around a generic scene, with a lightgun aimed at the screen">
 
-One border serves one gun or two. Each camera reads the same frame. AimBorder does not draw a second border, and it does not ship the Linux driver, firmware, logos, or artwork from Sinden. You install those yourself. Relative mouse movement and two-player virtual gamepads belong to [lightgun-relmouse](https://github.com/07dcolem/lightgun-relmouse). An optional Omarchy bar panel is [Lightgun](https://github.com/07dcolem/omarchy-lightgun). A separate BepInEx 5 mod for two-player aiming in THE HOUSE OF THE DEAD 2: Remake is [HOTD2 2P Lightgun](https://github.com/07dcolem/hotd2-remake-2p-lightgun).
+On that overlay, one border stays above any fullscreen game, for one camera lightgun or two. Native emulators and Wine or Proton games share the same frame. Each camera reads it. AimBorder does not draw a second border, and it does not ship the Linux driver, firmware, logos, or artwork from Sinden. You install those yourself. Relative mouse movement and two-player virtual gamepads belong to [lightgun-relmouse](https://github.com/07dcolem/lightgun-relmouse). An optional Omarchy bar panel is [Lightgun](https://github.com/07dcolem/omarchy-lightgun).
 
-AimBorder is an independent project. It is not affiliated with, endorsed by, or sponsored by Sinden Technology Ltd, SEGA, or MegaPixel Studio.
+The usual jobs are:
+
+- A Sinden-style camera lightgun on Linux, under Hyprland or another Wayland compositor, that needs a white frame around the picture.
+- Any fullscreen game whose own window would cover an ordinary border.
+- A Wine or Proton game on XWayland that aims from raw input, including a Unity lightgun game. The desktop cursor can move while the crosshair stays put, until something publishes relative motion.
+- A game that accepts gamepad aim, including two players, each on a virtual gamepad.
+- RetroArch or MAME, when the emulator already reads the gun's absolute device. Those need the border and usually the driver.
+
+AimBorder is an independent project. It is not affiliated with, endorsed by, or sponsored by Sinden Technology Ltd.
 
 <img src="assets/border-on-screen.png" width="800" alt="Illustration of AimBorder's black outer border and white inner border around a generic game scene, with a panel-icon cutout">
 
 ## Contents
 
-- [How the four programs fit together](#how-the-four-programs-fit-together)
+- [How the programs fit together](#how-the-programs-fit-together)
 - [Features](#features)
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
@@ -34,24 +42,24 @@ AimBorder is an independent project. It is not affiliated with, endorsed by, or 
 - [FAQ](#faq)
 - [Compatibility and limitations](#compatibility-and-limitations)
 - [Uninstall](#uninstall)
+- [Example setup: THE HOUSE OF THE DEAD 2: Remake](#example-setup-the-house-of-the-dead-2-remake)
 - [Related projects](#related-projects)
 - [Trademarks](#trademarks)
 - [License](#license)
 
-## How the four programs fit together
+## How the programs fit together
 
-A camera lightgun on Wayland needs three different jobs, and a fourth if a particular game aims in its own way. Each repository does one of them. AimBorder and lightgun-relmouse each work on their own. The Lightgun panel is optional and depends on AimBorder, lightgun-relmouse, or both.
+A camera lightgun on Wayland needs three different jobs. Each repository does one of them. AimBorder and lightgun-relmouse each work on their own. The Lightgun panel is optional and depends on AimBorder, lightgun-relmouse, or both. A game that places its own crosshairs may also need a mod written for that title. One worked example is at the end of this page.
 
 | Program | What it does |
 | --- | --- |
 | [AimBorder](https://github.com/07dcolem/aimborder) (this repository) | Draws the white tracking border on the Wayland overlay layer, and starts, stops, and calibrates the Linux driver from Sinden. |
 | [lightgun-relmouse](https://github.com/07dcolem/lightgun-relmouse) | Grabs each gun's absolute mouse. Single-player mode publishes one relative virtual mouse. Two-player mode publishes one virtual uinput gamepad per gun. |
 | [Lightgun](https://github.com/07dcolem/omarchy-lightgun) | Optional Omarchy bar panel. It depends on AimBorder, lightgun-relmouse, or both, and only calls them. It does not draw the border and it does not grab the pointer. |
-| [HOTD2 2P Lightgun](https://github.com/07dcolem/hotd2-remake-2p-lightgun) | Independent BepInEx 5 mod for THE HOUSE OF THE DEAD 2: Remake. It places each player's crosshair from the mouse or from a virtual gamepad. It does not start AimBorder or lightgun-relmouse. |
 
 Native emulators that already read the lightgun's absolute device, such as RetroArch or MAME, need the border and usually need the driver. Leave lightgun-relmouse off for those. Grabbing the absolute device takes the gun away from the emulator.
 
-Wine and Proton are the other way around on the setup this was tested with (GE-Proton11-5 on XWayland). There, the X11 driver in Wine (`winex11`) builds raw mouse input from relative motion. An absolute lightgun still moves the desktop cursor, and a game that aims with raw input never sees a delta, so the crosshair stays put. lightgun-relmouse is the userspace workaround. Two guns cannot be two mice inside one Wine process, so two-player aiming uses two virtual gamepads instead. Details are in [Troubleshooting](#troubleshooting) and in the [two-player example](#two-players).
+Wine and Proton are the other way around on the setup this was tested with (GE-Proton11-5 on XWayland). There, the X11 driver in Wine (`winex11`) builds raw mouse input from relative motion. An absolute lightgun still moves the desktop cursor, and a game that aims with raw input never sees a delta, so the crosshair stays put. lightgun-relmouse is the userspace workaround. Two guns cannot be two mice inside one Wine process, so two-player aiming uses two virtual gamepads instead. Other games were not part of that test. Details are in [Troubleshooting](#troubleshooting) and in the [two-player walkthrough](#two-players). The tested game is named in the [example setup](#example-setup-the-house-of-the-dead-2-remake).
 
 ## Features
 
@@ -140,7 +148,7 @@ Check the version:
 aimborder --version
 ```
 
-This repository does not install the Linux driver from Sinden, lightgun-relmouse, the Omarchy panel, BepInEx, or any game. Those stay in their own install steps.
+This repository does not install the Linux driver from Sinden, lightgun-relmouse, the Omarchy panel, or any game. Those stay in their own install steps.
 
 ## Quick start
 
@@ -492,7 +500,7 @@ Clients talk to `$XDG_RUNTIME_DIR/aimborder.sock` (mode `0600`). The socket dire
 
 ## One player
 
-This is one working arrangement for a single Sinden Lightgun and a Windows game under Proton on XWayland. Paths are samples. Use the folders on your machine. THE HOUSE OF THE DEAD 2: Remake is the example because its raw-input aim is the usual case. The same border and the same driver are what RetroArch and MAME need; skip the relative-mouse and BepInEx steps for those.
+This is one working arrangement for a single Sinden Lightgun and a fullscreen game. Paths are samples. Use the folders on your machine. A Wine or Proton game that aims with raw input needs the relative-mouse step. RetroArch, MAME, and other native programs that already read the absolute device need the border and the driver. Skip the relative-mouse step for those.
 
 1. Install the Linux driver from [Sinden](https://www.sindenlightgun.com/) yourself ([Linux notes](https://www.sindenwiki.org/wiki/Linux_Unix_Guide)). Point `[driver] path` at the folder that contains `LightgunMono.exe`, or leave `path` unset and put that release under `~/Games` with a name that starts with `SindenLightgun`. A sample path is `~/Games/SindenLightgun/Lightgun`.
 
@@ -515,41 +523,40 @@ This is one working arrangement for a single Sinden Lightgun and a Windows game 
 
    That grabs the absolute gun and publishes one relative virtual mouse named `Lightgun Relative Mouse`. Install lightgun-relmouse from <https://github.com/07dcolem/lightgun-relmouse>. Leave it off for a native emulator that wants the absolute device.
 
-4. Run the game on XWayland. Leave Proton's native Wayland driver off. In the Wine prefix, turn off the pointer grab. Sample prefix `~/Games/Heroic/Prefixes/HouseOfTheDead2`:
+4. Run a Wine or Proton game on XWayland. Leave Proton's native Wayland driver off. In the Wine prefix, turn off the pointer grab. Sample prefix `~/Games/Heroic/Prefixes/MyGame`:
 
    ```sh
-   WINEPREFIX=~/Games/Heroic/Prefixes/HouseOfTheDead2 \
+   WINEPREFIX=~/Games/Heroic/Prefixes/MyGame \
      wine reg add 'HKCU\Software\Wine\X11 Driver' /v GrabPointer /t REG_SZ /d N /f
-   WINEPREFIX=~/Games/Heroic/Prefixes/HouseOfTheDead2 \
+   WINEPREFIX=~/Games/Heroic/Prefixes/MyGame \
      wine reg add 'HKCU\Software\Wine\X11 Driver' /v GrabFullscreen /t REG_SZ /d N /f
    ```
 
    `GrabPointer=N` stops Wine from confining the pointer. `GrabFullscreen=N` stops the fullscreen grab that pins the cursor in a corner.
 
-5. For THE HOUSE OF THE DEAD 2: Remake, install [BepInEx](https://github.com/BepInEx/BepInEx) 5 for 64-bit Windows into the game folder, then [HOTD2 2P Lightgun](https://github.com/07dcolem/hotd2-remake-2p-lightgun). Follow those projects' own install steps. AimBorder does not include either project. The mod's `Auto` mode uses the mouse when no gamepad is resolved, and `OnePlayerMouse` forces Player 1 onto the cursor.
-
-   Heroic has to load BepInEx's `winhttp` proxy. Set this environment variable for the game:
-
-   ```text
-   WINEDLLOVERRIDES=winhttp=n,b
-   ```
-
-   On Steam the same setting is a launch option: `WINEDLLOVERRIDES="winhttp=n,b" %command%`. BepInEx documents the override in [Running under Proton/Wine](https://docs.bepinex.dev/articles/advanced/proton_wine.html).
-
-6. Optional: show the border with the game. Match the title or class Hyprland actually reports.
+5. Optional: show the border when the game is open. Match the title, class, or process Hyprland actually reports. A native emulator can match the process:
 
    ```toml
    [auto]
    enabled = true
 
    [[auto.rules]]
-   name = "House of the Dead 2 Remake"
-   window_title = "HOUSE OF THE DEAD 2"
+   name = "RetroArch"
+   window_class = "retroarch"
+   process = "retroarch"
+   ```
+
+   A Proton or Wine game can match the window title instead. Use the title your compositor reports:
+
+   ```toml
+   [[auto.rules]]
+   name = "My game"
+   window_title = "My Game"
    ```
 
    With `[driver] autostart = true`, that show also starts the driver if it is not already running.
 
-7. Player 1 recoil, if you want the solenoid:
+6. Player 1 recoil, if you want the solenoid:
 
    ```sh
    aimborder driver recoil on
@@ -561,11 +568,11 @@ The optional panel at <https://github.com/07dcolem/omarchy-lightgun> does the sa
 
 ## Two players
 
-Two Sinden lightguns share one border. They do not share one mouse. Wine and Proton give the process one mouse position, so the second gun has to show up as its own gamepad. lightgun-relmouse `gamepad2p` does that. HOTD2 2P Lightgun reads each pad's right stick as that player's aim.
+Two Sinden lightguns share one border. They do not share one mouse. Wine and Proton give the process one mouse position, so the second gun has to show up as its own virtual gamepad. lightgun-relmouse `gamepad2p` publishes one uinput pad per gun. The game has to aim each player from a gamepad. AimBorder does not place crosshairs.
 
-1. Do the driver, border, calibration, XWayland, and BepInEx steps from [One player](#one-player). Plug in both guns before you start the input mode. You still show one border.
+1. Do the driver, border, calibration, and XWayland steps from [One player](#one-player). Plug in both guns before you start the input mode. You still show one border. Skip `lightgun-relmouse mode relmouse`. `relmouse` and `gamepad2p` are different modes, and `mode` switches a running converter.
 
-2. Start two virtual gamepads instead of the relative mouse. Do not run both modes at once. `mode` switches a running converter.
+2. Start two virtual gamepads instead of the relative mouse. Do not run both modes at once.
 
    ```sh
    lightgun-relmouse mode gamepad2p
@@ -573,7 +580,7 @@ Two Sinden lightguns share one border. They do not share one mouse. Wine and Pro
 
    Player 1 is a uinput pad named `Lightgun Gamepad P1`. Player 2 is `Lightgun Gamepad P2`. Aim is the right stick. The left stick stays centered so a menu bound to it does not scroll. By default, player 1 matches USB `16c0:0f38` and then the older `16c0:0f01`. Player 2 matches `16c0:0f39` and then `16c0:0f02`. A lone `0f39` gun stays on player 2. The details and the config keys are in the [lightgun-relmouse](https://github.com/07dcolem/lightgun-relmouse) README.
 
-3. In the HOTD2 2P Lightgun config, leave `Mode` at `Auto`, or set `TwoPlayerGamepad`. `Auto` prefers a resolved gamepad over the mouse. Player 2 never takes the mouse. Follow that mod's own notes for menus, `MenuGuard`, and controller assignment: <https://github.com/07dcolem/hotd2-remake-2p-lightgun>.
+3. In the game, assign each player to its pad and aim from that pad's right stick. A title that only reads the Windows mouse cannot see the second gun. A native emulator that already reads the absolute device, such as RetroArch or MAME, should not use this mode. Leave lightgun-relmouse off so the emulator still sees the real gun.
 
 4. Recoil is per player. Player 1 and player 2 are independent:
 
@@ -585,7 +592,7 @@ Two Sinden lightguns share one border. They do not share one mouse. Wine and Pro
 
    `driver_recoil` and `driver_recoil_p2` should both print `on`. Each command restarts a running normal driver so that gun's solenoid setting is picked up. Turning one off does not change the other.
 
-5. The driver's own off-screen reload switches live in `LightgunMono.exe.config`. The HOTD2 mod's notes set `OffscreenReload` and `OffscreenReloadP2` so an intentional off-screen trigger becomes a reload. AimBorder never writes those keys. If every trigger is a reload, including shots aimed at the picture, the camera may have lost the border. See [the gun cannot see the border](#the-gun-cannot-see-the-border). That is separate from the recoil keys.
+5. The driver's own off-screen reload switches live in `LightgunMono.exe.config` as `OffscreenReload` and `OffscreenReloadP2`. AimBorder never writes those keys. A game or a mod may tell you to set them so an intentional off-screen trigger becomes a reload. If every trigger is a reload, including shots aimed at the picture, the camera may have lost the border. See [the gun cannot see the border](#the-gun-cannot-see-the-border). That is separate from the recoil keys.
 
 The Lightgun panel's **2P Gamepads** button runs `lightgun-relmouse mode gamepad2p`. **P1 Recoil** and **P2 Recoil** call the two recoil commands above.
 
@@ -637,13 +644,13 @@ A PNG whose center is opaque also covers the game. The center of a custom frame 
 
 Also called "raw input ignores absolute mouse".
 
-The desktop cursor follows the gun, and the game's crosshair does not. This can happen when the game aims from raw mouse motion and the Wine or Proton build only turns relative movement into that stream. Unity games such as THE HOUSE OF THE DEAD 2: Remake read raw mouse motion. On the tested setup, GE-Proton11-5 on XWayland, an absolute lightgun moved the desktop cursor and the raw-input stream stayed empty.
+The desktop cursor follows the gun, and the game's crosshair does not. This can happen when the game aims from raw mouse motion and the Wine or Proton build only turns relative movement into that stream. The usual case is raw mouse motion, including in a Unity lightgun game. On the tested setup, GE-Proton11-5 on XWayland, an absolute lightgun moved the desktop cursor and the raw-input stream stayed empty. That game is named in the [example setup](#example-setup-the-house-of-the-dead-2-remake).
 
-That setup did not turn the absolute motion into raw deltas. [Proton issue #10189](https://github.com/ValveSoftware/Proton/issues/10189) describes the related `winex11` valuator mix-up on XWayland. [Wine merge request 7429](https://gitlab.winehq.org/wine/wine/-/merge_requests/7429) (`winex11: Support absolute rawinput events and use window-relative coordinates`) was closed without being merged. Other Wine and Proton builds were not part of this test.
+That setup did not turn the absolute motion into raw deltas. [Proton issue #10189](https://github.com/ValveSoftware/Proton/issues/10189) describes the related `winex11` valuator mix-up on XWayland. [Wine merge request 7429](https://gitlab.winehq.org/wine/wine/-/merge_requests/7429) (`winex11: Support absolute rawinput events and use window-relative coordinates`) was closed without being merged. Other games, and other Wine and Proton builds, were not part of this test.
 
 For one gun, run `lightgun-relmouse mode relmouse` before the game. It grabs the absolute gun and emits a relative virtual mouse, which `winex11` can turn into raw deltas on that setup. Leave it off for RetroArch, MAME, and anything else that already reads the absolute device.
 
-For two guns, a second relative mouse is still one Windows mouse. Use `lightgun-relmouse mode gamepad2p` and a game that aims from two gamepads. HOTD2 2P Lightgun is that mod for THE HOUSE OF THE DEAD 2: Remake. It does not make `winex11` accept an absolute device.
+For two guns, a second relative mouse is still one Windows mouse. Use `lightgun-relmouse mode gamepad2p` and a game that aims from two gamepads. See [Two players](#two-players). That does not make `winex11` accept an absolute device.
 
 ### "pointer stuck at screen corners in Wine"
 
@@ -708,7 +715,7 @@ Presets are the six built-in color and width combinations. Profiles are named bl
 | --- | --- | --- |
 | Compositor | Hyprland 0.57 | Sway, River, and Niri should render the border, because they implement `wlr-layer-shell`. The Hyprland helpers (auto IPC, edge resize, fullscreen, cursor hole) do nothing there. GNOME (Mutter) and X11 cannot show the overlay. |
 | Desktop | Omarchy 4.6 | Other Hyprland setups use the same binary. The bar panel is a separate Omarchy plugin. |
-| Windows games | GE-Proton11-5, XWayland | Other Proton and Wine builds were not part of that setup. Native Wayland Wine is the wrong path for this border plus the pointer-grab workaround. |
+| Windows games | GE-Proton11-5 on XWayland, for the game named in the [example setup](#example-setup-the-house-of-the-dead-2-remake) | Other games, and other Proton and Wine builds, were not part of that test. Native Wayland Wine is the wrong path for this border plus the pointer-grab workaround. |
 | Sinden Linux software | V2.05 (`LightgunMono.exe` via `/usr/bin/mono`) | Other releases that still ship that executable in a known layout can be discovered. AimBorder does not pass `joystick` or `steam`. |
 | Sinden firmware | 2.1, product ids `0f38`, `0f39`, `0f01`, `0f02` on vendor `16c0` | Other firmware is untested. AimBorder never writes firmware. |
 
@@ -758,21 +765,52 @@ rm -f ~/.local/state/aimborder/hypr-resize.json
 
 If a crash left `general:resize_on_border` off, run `aimborder hide` before you delete the binary, or turn that Hyprland setting back on yourself. Deleting `hypr-resize.json` without restoring the setting leaves Hyprland as it is.
 
-Uninstalling AimBorder does not remove the Linux driver from Sinden, Wine prefixes, lightgun-relmouse, the Lightgun panel, BepInEx, or HOTD2 2P Lightgun. The socket and the driver lock live under `$XDG_RUNTIME_DIR` and disappear with the session.
+Uninstalling AimBorder does not remove the Linux driver from Sinden, Wine prefixes, lightgun-relmouse, the Lightgun panel, or a game mod you installed beside it. The socket and the driver lock live under `$XDG_RUNTIME_DIR` and disappear with the session.
+
+## Example setup: THE HOUSE OF THE DEAD 2: Remake
+
+This is the Windows game the Proton notes above were tested with: THE HOUSE OF THE DEAD 2: Remake, a Unity game, on GE-Proton11-5 and XWayland. Other games were not part of that test. Use the general border, driver, XWayland, `GrabPointer`, and `GrabFullscreen` steps in [One player](#one-player) and [Two players](#two-players).
+
+The authoritative source for this title is [HOTD2 2P Lightgun](https://github.com/07dcolem/hotd2-remake-2p-lightgun). Follow that repository for menus, `MenuGuard`, controller assignment, and the mod's own config. AimBorder does not include the mod or [BepInEx](https://github.com/BepInEx/BepInEx).
+
+House of the Dead Remake (the earlier remake, not THE HOUSE OF THE DEAD 2: Remake) is a different game. Its usual notes are on the [Sinden wiki page for that title](https://www.sindenwiki.org/wiki/The_House_of_the_Dead_Remake). Do not copy that plugin into the House of the Dead 2 folder. [HOTD2 Remake Lightgun Fix](https://github.com/Disc0-LightgunMad/HOTD2-Remake-Lightgun-Fix) by Disc0-LightgunMad is a separate aiming mod.
+
+**One player.** Install BepInEx 5 for 64-bit Windows into the game folder, then HOTD2 2P Lightgun. Follow those projects' own install steps. Run `lightgun-relmouse mode relmouse` before the game. The mod's `Auto` mode uses the mouse when no gamepad is resolved, and `OnePlayerMouse` forces Player 1 onto the cursor.
+
+Heroic has to load BepInEx's `winhttp` proxy. Set this environment variable for the game:
+
+```text
+WINEDLLOVERRIDES=winhttp=n,b
+```
+
+On Steam the same setting is a launch option: `WINEDLLOVERRIDES="winhttp=n,b" %command%`. BepInEx documents the override in [Running under Proton/Wine](https://docs.bepinex.dev/articles/advanced/proton_wine.html).
+
+Optional auto-show. Match the title Hyprland actually reports:
+
+```toml
+[auto]
+enabled = true
+
+[[auto.rules]]
+name = "House of the Dead 2 Remake"
+window_title = "HOUSE OF THE DEAD 2"
+```
+
+**Two players.** Use the same border, driver, XWayland, and BepInEx steps. Plug in both guns, then `lightgun-relmouse mode gamepad2p`. The mod reads each pad's right stick as that player's aim. In the mod config, leave `Mode` at `Auto`, or set `TwoPlayerGamepad`. `Auto` prefers a resolved gamepad over the mouse. Player 2 never takes the mouse.
+
+Player 1 and player 2 recoil stay the general commands, `aimborder driver recoil` and `aimborder driver recoil-p2`. The mod's notes set `OffscreenReload` and `OffscreenReloadP2` in `LightgunMono.exe.config` so an intentional off-screen trigger becomes a reload. AimBorder never writes those keys. If every trigger is a reload, including shots aimed at the picture, the camera may have lost the border. See [the gun cannot see the border](#the-gun-cannot-see-the-border).
 
 ## Related projects
 
 - [lightgun-relmouse](https://github.com/07dcolem/lightgun-relmouse) converts an absolute lightgun mouse into a relative virtual mouse, or into one virtual uinput gamepad per player. Use `relmouse` for one gun in a Wine or Proton raw-input game. Use `gamepad2p` for two guns. Leave it off for emulators that read the absolute device.
 - [Lightgun](https://github.com/07dcolem/omarchy-lightgun) is an optional Omarchy bar widget (`io.github.07dcolem.lightgun`). Left-click opens the panel, right-click toggles the border, middle-click cycles off, 16:9, 4:3, off. The panel calls `aimborder` for the border, presets, profiles, and the driver, including both recoil switches, and it publishes the bar-icon rectangle that AimBorder cuts out. It also switches lightgun-relmouse between off, 1P mouse, and 2P gamepads. It depends on AimBorder, lightgun-relmouse, or both. It does not install them or the driver, and it does not draw the border itself.
-- [HOTD2 2P Lightgun](https://github.com/07dcolem/hotd2-remake-2p-lightgun) is an independent BepInEx 5 mod for THE HOUSE OF THE DEAD 2: Remake. It places each crosshair from absolute mouse or gamepad coordinates. It is not part of this repository.
+- [HOTD2 2P Lightgun](https://github.com/07dcolem/hotd2-remake-2p-lightgun) is an independent BepInEx 5 mod for THE HOUSE OF THE DEAD 2: Remake. It places each crosshair from absolute mouse or gamepad coordinates. The [example setup](#example-setup-the-house-of-the-dead-2-remake) points at it. It is not part of this repository.
 
 Third-party tools. These are separate projects; follow their own install steps:
 
 - [BepInEx](https://github.com/BepInEx/BepInEx) and [its Proton/Wine notes](https://docs.bepinex.dev/articles/advanced/proton_wine.html)
 - [HOTD2 Remake Lightgun Fix](https://github.com/Disc0-LightgunMad/HOTD2-Remake-Lightgun-Fix) by Disc0-LightgunMad, a separate aiming mod
 - [DemulShooter](https://github.com/argonlefou/DemulShooter) by argonlefou, for arcade emulators that need several lightguns
-
-House of the Dead Remake (the earlier remake, not THE HOUSE OF THE DEAD 2: Remake) is a different game. Its usual notes are on the [Sinden wiki page for that title](https://www.sindenwiki.org/wiki/The_House_of_the_Dead_Remake). Do not copy that plugin into the House of the Dead 2 folder.
 
 ## Trademarks
 
