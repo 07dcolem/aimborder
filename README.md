@@ -6,7 +6,7 @@ AimBorder 0.3.2 draws a click-through white border on a Linux Wayland desktop so
 
 One border serves one gun or two. Each camera reads the same frame. AimBorder does not draw a second border, and it does not ship the Linux driver, firmware, logos, or artwork from Sinden. You install those yourself. Relative mouse movement and two-player virtual gamepads belong to [lightgun-relmouse](https://github.com/07dcolem/lightgun-relmouse). An optional Omarchy bar panel is [Lightgun](https://github.com/07dcolem/omarchy-lightgun). A separate BepInEx 5 mod for two-player aiming in THE HOUSE OF THE DEAD 2: Remake is [HOTD2 2P Lightgun](https://github.com/07dcolem/hotd2-remake-2p-lightgun).
 
-AimBorder is not affiliated with, endorsed by, or sponsored by Sinden Technology Ltd. Where a game is named below, that is nominative use. AimBorder is not affiliated with or endorsed by SEGA or MegaPixel Studio.
+AimBorder is an independent project. It is not affiliated with, endorsed by, or sponsored by Sinden Technology Ltd, SEGA, or MegaPixel Studio.
 
 <img src="assets/border-on-screen.png" width="800" alt="Illustration of AimBorder's black outer border and white inner border around a generic game scene, with a panel-icon cutout">
 
@@ -40,18 +40,18 @@ AimBorder is not affiliated with, endorsed by, or sponsored by Sinden Technology
 
 ## How the four programs fit together
 
-A camera lightgun on Wayland needs three different jobs, and a fourth if a particular game aims in its own way. Each repository does one of them. Any of the first three can be used alone.
+A camera lightgun on Wayland needs three different jobs, and a fourth if a particular game aims in its own way. Each repository does one of them. AimBorder and lightgun-relmouse each work on their own. The Lightgun panel is optional and depends on AimBorder, lightgun-relmouse, or both.
 
 | Program | What it does |
 | --- | --- |
 | [AimBorder](https://github.com/07dcolem/aimborder) (this repository) | Draws the white tracking border on the Wayland overlay layer, and starts, stops, and calibrates the Linux driver from Sinden. |
 | [lightgun-relmouse](https://github.com/07dcolem/lightgun-relmouse) | Grabs each gun's absolute mouse. Single-player mode publishes one relative virtual mouse. Two-player mode publishes one virtual uinput gamepad per gun. |
-| [Lightgun](https://github.com/07dcolem/omarchy-lightgun) | Optional Omarchy bar panel. It calls the two programs above. It does not draw the border and it does not grab the pointer. |
+| [Lightgun](https://github.com/07dcolem/omarchy-lightgun) | Optional Omarchy bar panel. It depends on AimBorder, lightgun-relmouse, or both, and only calls them. It does not draw the border and it does not grab the pointer. |
 | [HOTD2 2P Lightgun](https://github.com/07dcolem/hotd2-remake-2p-lightgun) | Independent BepInEx 5 mod for THE HOUSE OF THE DEAD 2: Remake. It places each player's crosshair from the mouse or from a virtual gamepad. It does not start AimBorder or lightgun-relmouse. |
 
 Native emulators that already read the lightgun's absolute device, such as RetroArch or MAME, need the border and usually need the driver. Leave lightgun-relmouse off for those. Grabbing the absolute device takes the gun away from the emulator.
 
-Wine and Proton are the other way around. The X11 driver in Wine (`winex11`) builds raw mouse input from relative motion. An absolute lightgun still moves the desktop cursor, and a game that aims with raw input never sees a delta, so the crosshair stays put. lightgun-relmouse is the userspace workaround. Two guns cannot be two mice inside one Wine process, so two-player aiming uses two virtual gamepads instead. Details are in [Troubleshooting](#troubleshooting) and in the [two-player example](#two-players).
+Wine and Proton are the other way around on the setup this was tested with (GE-Proton11-5 on XWayland). There, the X11 driver in Wine (`winex11`) builds raw mouse input from relative motion. An absolute lightgun still moves the desktop cursor, and a game that aims with raw input never sees a delta, so the crosshair stays put. lightgun-relmouse is the userspace workaround. Two guns cannot be two mice inside one Wine process, so two-player aiming uses two virtual gamepads instead. Details are in [Troubleshooting](#troubleshooting) and in the [two-player example](#two-players).
 
 ## Features
 
@@ -126,10 +126,11 @@ cargo install --path . --root ~/.local
 
 `cargo install --root ~/.local` puts the binary at `~/.local/bin/aimborder`. The systemd unit expects that path. Make sure `~/.local/bin` is on `PATH`.
 
-Or build and copy a release binary yourself:
+Or build a release binary and copy it into `~/.local/bin`:
 
 ```sh
 cargo build --release
+mkdir -p ~/.local/bin
 install -m 0755 target/release/aimborder ~/.local/bin/aimborder
 ```
 
@@ -584,7 +585,7 @@ Two Sinden lightguns share one border. They do not share one mouse. Wine and Pro
 
    `driver_recoil` and `driver_recoil_p2` should both print `on`. Each command restarts a running normal driver so that gun's solenoid setting is picked up. Turning one off does not change the other.
 
-5. The driver's own off-screen reload switches live in `LightgunMono.exe.config`. The HOTD2 mod's notes set `OffscreenReload` and `OffscreenReloadP2` so an intentional off-screen trigger becomes a reload. AimBorder never writes those keys. If every trigger is a reload, including shots aimed at the picture, the camera has lost the border. That is the next section, not a recoil-key problem.
+5. The driver's own off-screen reload switches live in `LightgunMono.exe.config`. The HOTD2 mod's notes set `OffscreenReload` and `OffscreenReloadP2` so an intentional off-screen trigger becomes a reload. AimBorder never writes those keys. If every trigger is a reload, including shots aimed at the picture, the camera may have lost the border. See [the gun cannot see the border](#the-gun-cannot-see-the-border). That is separate from the recoil keys.
 
 The Lightgun panel's **2P Gamepads** button runs `lightgun-relmouse mode gamepad2p`. **P1 Recoil** and **P2 Recoil** call the two recoil commands above.
 
@@ -592,7 +593,7 @@ The Lightgun panel's **2P Gamepads** button runs `lightgun-relmouse mode gamepad
 
 ### The gun cannot see the border
 
-The trigger reloads, there is no solenoid kick, and the cursor sits off in a corner or off the picture. The camera lost the white frame. The Linux driver then treats the aim as off the screen. Lightgun games treat an off-screen shot as a reload, and the driver does not fire recoil for a shot it considers off the tracked picture. `aimborder driver recoil on` does not fix that. The key only allows a kick when the camera can already see the frame.
+The trigger reloads, there is no solenoid kick, and the cursor sits off in a corner or off the picture. This can happen when the camera has lost the white frame. The Linux driver then treats the aim as off the screen. Lightgun games often treat an off-screen shot as a reload, and the driver does not fire recoil for a shot it considers off the tracked picture. `aimborder driver recoil on` does not fix a camera that cannot see the frame. The key only allows a kick when the camera can already see it.
 
 Check, in order:
 
@@ -600,25 +601,25 @@ Check, in order:
 2. The border is on the monitor the gun is facing. `monitor: focused` follows Hyprland's focused output, which may not be the television. Set `monitor` to that output's name, or use `all`.
 3. The inner band is white and wide enough to see. The default is `#FFFFFF` at 2% of the screen height, with a black outer band at 3%. A thin band, a dark primary color, or `primary.enabled = false` gives the camera nothing to lock. `aimborder preset big` uses 3.5% white and 3.5% black. `aimborder preset default` restores the usual frame.
 4. A custom PNG is not covering the center with opaque pixels, and its border is actually white. Clear it with `aimborder set --clear-image`.
-5. The overlay is above the game. If the border disappears only while a game is fullscreen, the compositor is not keeping the overlay layer above fullscreen surfaces. See the next symptom.
+5. The overlay is above the game. If the border disappears only while a game is fullscreen, the compositor may not be keeping the overlay layer above fullscreen surfaces. See the next symptom, and check which compositor you are running.
 6. Calibrate again with `aimborder driver calibrate` after the border is known to be visible. Calibration hides AimBorder's border while it runs and puts it back afterwards.
 7. The lens is clear, and the room is not washing the white out. The black outer band is there so the white edge still reads against a bright scene.
 
-Both guns read the same frame. If only one gun reloads on every trigger, that gun's camera is the one that cannot see the frame. Player 2 recoil is `aimborder driver recoil-p2`, which is a different switch from the camera losing the border.
+Both guns read the same frame. If only one gun reloads on every trigger, a likely explanation is that this gun's camera cannot see the frame. Check that gun's aim, lens, and view of the border before you change recoil. Player 2 recoil is `aimborder driver recoil-p2`, a different switch from the camera losing the border.
 
 ### Device numbers changed after a reboot
 
 `/dev/ttyACM0` becoming `/dev/ttyACM1`, or `/dev/input/event5` becoming `/dev/input/event7`, is normal. AimBorder does not remember the old path.
 
-Stop the driver if it is still the process from before the replug, then start it again. The new start scans `/sys/class/tty` and claims the lowest `ttyACM` device whose USB id is `16c0:0f38`, `16c0:0f39`, `16c0:0f01`, or `16c0:0f02`. Confirm with `aimborder driver status` (`running`) and, if the cursor still dies when a game opens, read `~/.local/state/aimborder/driver.log`. A line that no Sinden lightgun was found on a `ttyACM` device means the scan saw none of those four ids. The driver was still started, without a controlling terminal.
+Stop the driver if it is still the process from before the replug, then start it again. The new start scans `/sys/class/tty` and claims the lowest `ttyACM` device whose USB id is `16c0:0f38`, `16c0:0f39`, `16c0:0f01`, or `16c0:0f02`. Confirm with `aimborder driver status` (`running`) and, if the cursor still dies when a game opens, read `~/.local/state/aimborder/driver.log`. A log line that says no Sinden lightgun was found on a `ttyACM` device means the scan saw none of those four ids. In that case the driver was still started, without a controlling terminal.
 
 AimBorder does not open the mouse event node. If lightgun-relmouse was pinned to `device_path = "/dev/input/eventN"`, that path is stale after the reboot. Clear `device_path` and let it match vendor `16c0` and the product ids, or set the path to the node the kernel assigned this boot. With `device_path` unset, a running converter that loses the gun waits and grabs the new node when it appears. `lightgun-relmouse status` shows which device it holds.
 
 ### "Sinden mouse stops when game launches"
 
-The driver exits when the game starts, or the cursor dies as the game takes the USB port. The Linux driver was started without a controlling terminal, and Wine's open of `ttyACM*` hung the session up.
+The driver can exit when the game starts, or the cursor can die as the game opens the USB port. This can happen when the Linux driver was started without a controlling terminal, and Wine's open of `ttyACM*` then hangs that session.
 
-Start the driver with `aimborder driver start`, or set `[driver] autostart = true` so auto-show does it. Confirm `aimborder driver status` says `running` after the game is open. AimBorder claims only `ttyACM` devices with the four USB ids above. A missing port is logged, and the driver still starts, but it then has no terminal claim.
+Check `aimborder driver status` after the game is open, and read `~/.local/state/aimborder/driver.log` if the cursor dies. Start the driver with `aimborder driver start`, or set `[driver] autostart = true` so auto-show does it. Confirm status says `running`. AimBorder claims only `ttyACM` devices with the four USB ids above. If no matching port is present, the log says so and the driver still starts, but then it has no terminal claim.
 
 Stopping the driver with the vendor stop script, or with a bare `kill` of every `mono` process, is outside this wrapper. `aimborder driver stop` only signals a process it can identify as this driver.
 
@@ -626,7 +627,7 @@ A border the camera cannot see can look similar, because the pointer stops track
 
 ### "border hidden behind fullscreen game"
 
-The overlay has to be on the `wlr-layer-shell` overlay layer. Hyprland 0.57 shows that layer above fullscreen Wayland and XWayland windows. If the border disappears only while a game is fullscreen, the compositor is not keeping the overlay layer above fullscreen surfaces. GNOME (Mutter) and a bare X11 session cannot show this overlay at all.
+The overlay has to be on the `wlr-layer-shell` overlay layer. Hyprland 0.57 shows that layer above fullscreen Wayland and XWayland windows. If the border disappears only while a game is fullscreen, this can happen when the compositor is not keeping the overlay layer above fullscreen surfaces. Check which compositor you are running. GNOME (Mutter) and a bare X11 session cannot show this overlay at all.
 
 `aimborder status` prints `visible: false` when the surfaces have been removed. `aimborder show` maps them again.
 
@@ -636,25 +637,25 @@ A PNG whose center is opaque also covers the game. The center of a custom frame 
 
 Also called "raw input ignores absolute mouse".
 
-The desktop cursor follows the gun, and the game's crosshair does not. Unity games such as THE HOUSE OF THE DEAD 2: Remake read raw mouse motion. In Wine's X11 driver, raw motion is taken from relative valuators only. An absolute lightgun produces absolute pointer motion, so the cursor moves and the raw-input stream stays empty.
+The desktop cursor follows the gun, and the game's crosshair does not. This can happen when the game aims from raw mouse motion and the Wine or Proton build only turns relative movement into that stream. Unity games such as THE HOUSE OF THE DEAD 2: Remake read raw mouse motion. On the tested setup, GE-Proton11-5 on XWayland, an absolute lightgun moved the desktop cursor and the raw-input stream stayed empty.
 
-Upstream Wine does not turn that absolute motion into raw deltas. [Proton issue #10189](https://github.com/ValveSoftware/Proton/issues/10189) describes the related `winex11` valuator mix-up on XWayland. [Wine merge request 7429](https://gitlab.winehq.org/wine/wine/-/merge_requests/7429) (`winex11: Support absolute rawinput events and use window-relative coordinates`) was closed without being merged, so current Wine and Proton still do not feed an absolute device to raw input.
+That setup did not turn the absolute motion into raw deltas. [Proton issue #10189](https://github.com/ValveSoftware/Proton/issues/10189) describes the related `winex11` valuator mix-up on XWayland. [Wine merge request 7429](https://gitlab.winehq.org/wine/wine/-/merge_requests/7429) (`winex11: Support absolute rawinput events and use window-relative coordinates`) was closed without being merged. Other Wine and Proton builds were not part of this test.
 
-For one gun, run `lightgun-relmouse mode relmouse` before the game. It grabs the absolute gun and emits a relative virtual mouse, which `winex11` can turn into raw deltas. Leave it off for RetroArch, MAME, and anything else that already reads the absolute device.
+For one gun, run `lightgun-relmouse mode relmouse` before the game. It grabs the absolute gun and emits a relative virtual mouse, which `winex11` can turn into raw deltas on that setup. Leave it off for RetroArch, MAME, and anything else that already reads the absolute device.
 
 For two guns, a second relative mouse is still one Windows mouse. Use `lightgun-relmouse mode gamepad2p` and a game that aims from two gamepads. HOTD2 2P Lightgun is that mod for THE HOUSE OF THE DEAD 2: Remake. It does not make `winex11` accept an absolute device.
 
 ### "pointer stuck at screen corners in Wine"
 
-Wine's Wayland driver, and the X11 driver's pointer grab, can pin the cursor in a corner as soon as the game confines it. Run the game on XWayland, and set `GrabPointer` and `GrabFullscreen` to `N` under `HKCU\Software\Wine\X11 Driver`, as in the [one-player example](#one-player).
+This can happen when Wine's Wayland driver, or the X11 driver's pointer grab, pins the cursor in a corner as soon as the game confines it. Run the game on XWayland, and set `GrabPointer` and `GrabFullscreen` to `N` under `HKCU\Software\Wine\X11 Driver`, as in the [one-player example](#one-player). If the cursor is still stuck, check that the game is on XWayland and that both registry values are `N`.
 
 ### "clicking near the screen edge resizes the game window"
 
-Hyprland's `general:resize_on_border` treats a press at the screen edge as a resize. A lightgun trigger is that press. AimBorder turns the setting off while the border is visible and restores it on hide. After a crash, run `aimborder hide` or start AimBorder again. Both paths restore the saved value for the same Hyprland instance. See [Edge resize](#edge-resize).
+This can happen when Hyprland's `general:resize_on_border` is on. That setting treats a press at the screen edge as a resize, and a lightgun trigger is that press. AimBorder turns the setting off while the border is visible and restores it on hide. If the window still resizes, check the live `general:resize_on_border` value. After a crash, run `aimborder hide` or start AimBorder again. Both paths restore the saved value for the same Hyprland instance. See [Edge resize](#edge-resize).
 
 ### "more than one lightgun driver was found"
 
-Two directories under `~/Games` each contain `LightgunMono.exe`. Set `[driver] path` to the folder you want. AimBorder will not guess.
+This message means two directories under `~/Games` each contain `LightgunMono.exe`. Set `[driver] path` to the folder you want. AimBorder will not guess.
 
 ### Driver status says unavailable
 
@@ -722,7 +723,7 @@ Limits:
 - The icon hole is Hyprland-only, and only while a live marker file exists and the pointer is within 64 logical pixels.
 - Custom PNG files are capped at 32 MiB on disk, 16384 pixels on a side, and 256 MiB decoded.
 - `aimborder set --save` rewrites `config.toml` without the comments from `config init`.
-- AimBorder does not edit Hyprland, Omarchy, Wine, or the game's files, except those two recoil keys when you run the recoil commands.
+- AimBorder does not edit Hyprland, Omarchy, Wine, or the game's files. Recoil is separate: `EnableRecoil` and `EnableRecoilP2` live in the Sinden driver config, `LightgunMono.exe.config`, and AimBorder writes them only when you run the recoil commands.
 
 ## Uninstall
 
@@ -762,10 +763,10 @@ Uninstalling AimBorder does not remove the Linux driver from Sinden, Wine prefix
 ## Related projects
 
 - [lightgun-relmouse](https://github.com/07dcolem/lightgun-relmouse) converts an absolute lightgun mouse into a relative virtual mouse, or into one virtual uinput gamepad per player. Use `relmouse` for one gun in a Wine or Proton raw-input game. Use `gamepad2p` for two guns. Leave it off for emulators that read the absolute device.
-- [Lightgun](https://github.com/07dcolem/omarchy-lightgun) is an optional Omarchy bar widget (`io.github.07dcolem.lightgun`). Left-click opens the panel, right-click toggles the border, middle-click cycles off, 16:9, 4:3, off. The panel calls `aimborder` for the border, presets, profiles, and the driver, including both recoil switches, and it publishes the bar-icon rectangle that AimBorder cuts out. It also switches lightgun-relmouse between off, 1P mouse, and 2P gamepads. It does not install AimBorder or the driver, and it does not draw the border itself.
+- [Lightgun](https://github.com/07dcolem/omarchy-lightgun) is an optional Omarchy bar widget (`io.github.07dcolem.lightgun`). Left-click opens the panel, right-click toggles the border, middle-click cycles off, 16:9, 4:3, off. The panel calls `aimborder` for the border, presets, profiles, and the driver, including both recoil switches, and it publishes the bar-icon rectangle that AimBorder cuts out. It also switches lightgun-relmouse between off, 1P mouse, and 2P gamepads. It depends on AimBorder, lightgun-relmouse, or both. It does not install them or the driver, and it does not draw the border itself.
 - [HOTD2 2P Lightgun](https://github.com/07dcolem/hotd2-remake-2p-lightgun) is an independent BepInEx 5 mod for THE HOUSE OF THE DEAD 2: Remake. It places each crosshair from absolute mouse or gamepad coordinates. It is not part of this repository.
 
-Other people's tools, linked so you can find them. Follow their own install steps. Do not treat this README as their documentation:
+Third-party tools. These are separate projects; follow their own install steps:
 
 - [BepInEx](https://github.com/BepInEx/BepInEx) and [its Proton/Wine notes](https://docs.bepinex.dev/articles/advanced/proton_wine.html)
 - [HOTD2 Remake Lightgun Fix](https://github.com/Disc0-LightgunMad/HOTD2-Remake-Lightgun-Fix) by Disc0-LightgunMad, a separate aiming mod
@@ -773,11 +774,9 @@ Other people's tools, linked so you can find them. Follow their own install step
 
 House of the Dead Remake (the earlier remake, not THE HOUSE OF THE DEAD 2: Remake) is a different game. Its usual notes are on the [Sinden wiki page for that title](https://www.sindenwiki.org/wiki/The_House_of_the_Dead_Remake). Do not copy that plugin into the House of the Dead 2 folder.
 
-Nothing here describes a DRM or licensing bypass. The Wine settings above are pointer-grab and DLL-load options published by Wine and by BepInEx.
-
 ## Trademarks
 
-AimBorder is an independent tool. "Sinden Lightgun" and "works with" are nominative use, so you can tell what hardware the border is for. AimBorder is not affiliated with, endorsed by, or sponsored by Sinden Technology Ltd. It is not a Sinden product.
+AimBorder is an independent tool. The name Sinden Lightgun is used here so you can tell which hardware the border is for. AimBorder is not affiliated with, endorsed by, or sponsored by Sinden Technology Ltd. It is not a Sinden product.
 
 Sinden and Sinden Lightgun are trademarks of their owner. THE HOUSE OF THE DEAD is a trademark of SEGA. THE HOUSE OF THE DEAD 2: Remake is published by SEGA and developed by MegaPixel Studio. AimBorder is not affiliated with or endorsed by SEGA or MegaPixel Studio. The illustrations in this README are a generic scene, not game artwork.
 
